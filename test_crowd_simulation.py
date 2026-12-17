@@ -40,6 +40,35 @@ class CrowdSimulationTests(unittest.TestCase):
         self.assertLess(max(math.dist(poses[t][0], poses[t - 1][0])
                             for t in range(1, 41)), .25)
 
+    def test_crowd_facing_does_not_flicker_during_steering(self):
+        renderer = app.ShotRenderer(replace(
+            self.params, width=320, height=427, depth=app.Params().depth,
+            zoom=app.Params().zoom, crowd_count=12), supersample=1)
+        simulation = renderer.simulation
+        simulation.advance(180)
+        changes = 0
+        for index in range(len(renderer.people)):
+            facings = []
+            for frame in range(181):
+                dx, dy = simulation.drawing_direction(index, frame)
+                facings.append((dx * renderer.cam.sa + dy * renderer.cam.ca < 0,
+                                dx * renderer.cam.ca - dy * renderer.cam.sa > 0))
+            changes += sum(a != b for a, b in zip(facings, facings[1:]))
+        self.assertLessEqual(changes, 40)
+        expected = simulation.drawing_direction(2, 20)
+        simulation.advance(400)
+        self.assertEqual(simulation.drawing_direction(2, 20), expected)
+
+    def test_facing_eventually_follows_a_real_turn(self):
+        spec = crowd.CustomPedestrian(
+            "turn", ((-2, 0), (2, 0), (-2, 0)), walk_duration=81)
+        walker = crowd.CustomWalker(spec, 1.75, 12)
+        simulation = crowd_simulation.CrowdSimulation(self.params, [], [walker])
+        self.assertGreater(walker.drawing_pose(30)[2], 0)
+        self.assertLess(walker.drawing_pose(50)[2], 0)
+        self.assertEqual(walker.pose(40)[:2], (2, 0))
+        self.assertEqual(walker.pose(80)[:2], (-2, 0))
+
     def test_coincident_and_crossing_walkers_reduce_overlap(self):
         first, second = self.person(8), self.person(8, -1)
         simulation = crowd_simulation.CrowdSimulation(self.params, [first, second])

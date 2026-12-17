@@ -440,20 +440,26 @@ class CustomWalker:
     def drawing_pose(self, frame):
         pose = self.pose(frame)
         spec = self.spec
-        if (spec.side_walk_folder is None or len(spec.route) == 1
+        if (len(spec.route) == 1
                 or not spec.departure < frame < spec.walk_end(self.fps)):
             return pose
-        if "side_walk" not in self.frames:
-            self.frames["side_walk"] = load_side_walk(spec.side_walk_folder)
-        variants, _ = self.frames["side_walk"]
-        stride = spec.side_walk_stride * self.height
-        drawing = int(pose[4] / stride * len(variants[0]))
-        # Sample the steered path where this drawing began, not between drawings.
-        for previous in range(frame - 1, spec.departure - 1, -1):
-            candidate = self.pose(previous)
-            if int(candidate[4] / stride * len(variants[0])) != drawing:
-                break
-            pose = candidate
+        if spec.side_walk_folder is not None:
+            if "side_walk" not in self.frames:
+                self.frames["side_walk"] = load_side_walk(spec.side_walk_folder)
+            variants, _ = self.frames["side_walk"]
+            stride = spec.side_walk_stride * self.height
+            drawing = int(pose[4] / stride * len(variants[0]))
+            # Sample the steered path where this drawing began, not between drawings.
+            for previous in range(frame - 1, spec.departure - 1, -1):
+                candidate = self.pose(previous)
+                if int(candidate[4] / stride * len(variants[0])) != drawing:
+                    break
+                pose = candidate
+                frame = previous
+        if self.simulation is not None and self.interaction is None:
+            direction = self.simulation.drawing_direction(self.simulation_index, frame)
+            if math.hypot(*direction) > 1e-9:
+                pose = (*pose[:2], *direction, pose[4])
         return pose
 
     def guide_pose(self, frame):
@@ -687,7 +693,7 @@ class Person:
 
     def detour_frames(self, cam, t, generation, frames):
         if self.simulation is not None:
-            _, _, dx, dy, _ = self.simulation.pose(self.simulation_index, t)
+            dx, dy = self.simulation.drawing_direction(self.simulation_index, t)
         else:
             _, _, dx, dy, _ = self._detour_pose(t)
             dx *= self.dir_sign
@@ -1103,13 +1109,14 @@ def projected_visible_count(people, cam, frame):
     for person in people:
         if person.simulation is not None:
             pose = person.simulation.pose(person.simulation_index, frame)
+            motion = person.simulation.drawing_direction(person.simulation_index, frame)
         else:
             motion = (tuple(value * person.dir_sign
                             for value in person._detour_pose(frame)[2:4])
                       if person.detour else (0.0, 0.0))
             pose = (*person.ground_pose(frame), *motion, 0.0)
         generation = person.appearance_generation(frame, cam)
-        count += projected_person_visible(person, cam, pose[:2], pose[2:4],
+        count += projected_person_visible(person, cam, pose[:2], motion,
                                           generation=generation)
     return int(count)
 

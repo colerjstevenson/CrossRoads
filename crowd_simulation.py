@@ -79,6 +79,15 @@ class CrowdSimulation:
         initial = self._guides(0)[0]
         self.positions = initial.copy()
         self.motion = self._guides(0)[1]
+        speed = np.linalg.norm(self.motion, axis=1)
+        self.facing = np.divide(self.motion, speed[:, None], out=np.zeros_like(self.motion),
+                                where=speed[:, None] > 1e-9)
+        angle = math.radians(params.angle)
+        self.camera_axes = np.array(((math.sin(angle), math.cos(angle)),
+                                     (math.cos(angle), -math.sin(angle))))
+        components = self.facing @ self.camera_axes.T
+        self.facing_signs = np.column_stack((np.where(components[:, 0] < -1e-9, -1, 1),
+                                             np.where(components[:, 1] > 1e-9, 1, -1)))
         self.travel = np.zeros(self.count)
         for i in range(self.automatic):
             candidate = (self._clear_obstacles(i, initial[i], 0)
@@ -211,6 +220,12 @@ class CrowdSimulation:
             self.offsets[index] = 0
             self.corrections[index] = 0
             self.motion[index] = 0
+            guide_motion = self._guides(frame)[1][index]
+            speed = np.linalg.norm(guide_motion)
+            self.facing[index] = guide_motion / speed if speed > 1e-9 else 0
+            components = self.camera_axes @ guide_motion
+            self.facing_signs[index] = (-1 if components[0] < -1e-9 else 1,
+                                        1 if components[1] > 1e-9 else -1)
             self.travel[index] = 0
             self.blocked_time[index] = 0
             self.sides[index, :] = 0
@@ -271,9 +286,13 @@ class CrowdSimulation:
         return candidate
 
     def _record(self, frame):
-        poses = np.zeros((self.count, 8))
+        poses = np.zeros((self.count, 10))
         poses[:, :2] = self.positions
         poses[:, 2:4] = self.motion
+        components = self.facing @ self.camera_axes.T
+        magnitude = np.linalg.norm(components, axis=1)
+        components = self.facing_signs * np.maximum(np.abs(components), magnitude[:, None] * 1e-6)
+        poses[:, 8:10] = components @ self.camera_axes
         poses[:, 4] = self.travel
         poses[:, 5] = self.clock
         poses[:self.automatic, 6] = self.appearance_generations
@@ -292,12 +311,14 @@ class CrowdSimulation:
         return (self._latest, self.clock.copy(), self.offsets.copy(),
                 self.corrections.copy(), self.sides.copy(), self.positions.copy(),
                 self.travel.copy(), self.motion.copy(), self.appearance_generations.copy(),
-                self.blocked_time.copy(), self.traversal_indices.copy(), self.entered.copy())
+                self.blocked_time.copy(), self.traversal_indices.copy(), self.entered.copy(),
+                self.facing.copy(), self.facing_signs.copy())
 
     def _restore(self, state):
         (self._latest, self.clock, self.offsets, self.corrections, self.sides,
          self.positions, self.travel, self.motion, self.appearance_generations,
-         self.blocked_time, self.traversal_indices, self.entered) = (
+         self.blocked_time, self.traversal_indices, self.entered,
+         self.facing, self.facing_signs) = (
             state[0], *(array.copy() for array in state[1:]))
 
     def pose(self, index, frame):
@@ -315,6 +336,12 @@ class CrowdSimulation:
             return frame
         self.advance(int(frame))
         return float(self.history[int(frame)][index, 5])
+
+    def drawing_direction(self, index, frame):
+        if frame < 0:
+            return self.pose(index, frame)[2:4]
+        self.advance(int(frame))
+        return tuple(float(value) for value in self.history[int(frame)][index, 8:10])
 
     def advance(self, frame, cancelled=None):
         if frame <= self._latest:
@@ -350,12 +377,27 @@ class CrowdSimulation:
             for index in exited:
                 if self._exited(index):
                     self._handoff(index, self._latest)
+            self._update_facing()
             self._record(self._latest)
             if self._latest % 128 == 0:
                 self.checkpoints[self._latest] = self._snapshot()
                 self.checkpoints.move_to_end(self._latest)
                 if len(self.checkpoints) > 32:
                     self.checkpoints.popitem(last=False)
+
+    def _update_facing(self):
+        speed = np.linalg.norm(self.motion, axis=1)
+        moving = speed > 1e-9
+        unit = np.divide(self.motion, speed[:, None], out=np.zeros_like(self.motion),
+                         where=moving[:, None])
+        # Smooth heading over time, then retain each sprite-facing sign near its axis.
+        blend = 1 - math.exp(-1 / (self.params.anim_fps * .25))
+        filtered = self.facing + (unit - self.facing) * blend
+        self.facing[moving] = filtered[moving]
+        components = self.facing @ self.camera_axes.T
+        threshold = np.linalg.norm(components, axis=1)[:, None] * .18
+        self.facing_signs = np.where(components > threshold, 1,
+                                     np.where(components < -threshold, -1, self.facing_signs))
 
     def _allowed(self, index, start, end, guide, obstacles=()):
         radius = self.radii[index]
