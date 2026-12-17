@@ -21,9 +21,11 @@ import random
 import re
 import tempfile
 import threading
+import time
 import tkinter as tk
 import uuid
-from dataclasses import asdict, dataclass, field, replace
+import sys
+from dataclasses import InitVar, asdict, dataclass, field, replace
 from concurrent.futures import ProcessPoolExecutor
 from functools import lru_cache, partial
 from pathlib import Path
@@ -32,8 +34,14 @@ from tkinter import colorchooser, filedialog, messagebox, simpledialog, ttk
 import numpy as np
 from PIL import Image, ImageChops, ImageColor, ImageDraw, ImageTk
 
+import building_art
+import building_geometry
+import building_paths
+import building_render
 import crowd
+import crowd_simulation
 import dog as dog_mod
+import sequence_export
 
 HFOV_DEG = 40.0  # horizontal field of view of the virtual camera
 MAX_BARS_PER_BAND = 4000
@@ -41,10 +49,38 @@ ROAD_TEXTURE = Path(__file__).with_name("BG.png")
 BACKGROUND_TILES = 5
 MIN_BACKGROUND_ZOOM = 1.0 / BACKGROUND_TILES
 MAX_BACKGROUND_ZOOM = 2.0
+WORLD_RANGES = {
+    "road_width": (1, 30), "sidewalk_width": (0.2, 4),
+    "slab_length": (0.25, 4), "curb_shadow": (0, 1),
+    "sky_horizon": (0, 100),
+}
+SHADOW_RANGES = {
+    "shadow_angle": (0, 360), "shadow_length": (25, 300),
+    "shadow_sharpness": (0, 100), "shadow_offset": (-100, 100),
+}
 MIN_PERSON_SIZE, MAX_PERSON_SIZE = 0.5, 4.0
 BACKGROUND_TURN_DEG = 110
 DEFAULTS_PATH = Path.home() / ".crossroads" / "defaults.json"
 _PREVIEW_RENDERER = None
+
+TAB_SETTINGS = {
+    "Crosswalk": ("width", "height", "mode", "angle", "zoom", "tilt",
+                  "camera_shift", "stripe_count", "stripe_width", "stripe_gap",
+                  "depth", "stripe_wobble", "stripes_animated", "stripe_color"),
+    "World": ("sidewalks_enabled", "grass_enabled", "sky_enabled", "road_width",
+              "sidewalk_width", "slab_length", "curb_shadow", "sky_horizon",
+              "background_zoom", "background_animated", "background_perspective",
+              "background_images", "road_color", "sidewalk_color", "grass_color",
+              "sky_color"),
+    "Buildings": ("building_settings",),
+    "Crowd": ("crowd_enabled", "crowd_count", "person_size", "size_var",
+              "crowd_speed", "crowd_personal_space", "crowd_steering_strength",
+              "crowd_seed", "anim_fps", "anim_duration"),
+    "Shadows": ("master_shadows_enabled", "shadows_enabled", "shadow_style",
+                "shadow_angle", "shadow_length", "shadow_sharpness", "shadow_offset"),
+    "Dog": ("dog_enabled", "dog_blink", "dog_size", "dog_clearance", "dog_tilt",
+            "dog_hold"),
+}
 
 
 @dataclass
@@ -120,18 +156,36 @@ class Params:
     depth: float = 3.0  # length of each stripe across the walking lanes
     road_color: str = "#808080"
     stripe_color: str = "#ffffff"
+    sidewalks_enabled: bool = False
+    grass_enabled: bool = False
+    sky_enabled: bool = False
+    sky_horizon: float = 50.0  # percentage of image height from the top
+    road_width: float = 8.0
+    sidewalk_width: float = 1.2
+    slab_length: float = 1.0
+    sidewalk_color: str = "#b6b2a9"
+    grass_color: str = "#718653"
+    sky_color: str = "#87b9d5"
+    curb_shadow: float = 0.2
     # crowd
     crowd_enabled: bool = True
     crowd_count: int = 12
-    loop_pedestrians: bool = True
     person_size: float = 1.75  # world-unit height (stripe width is ~0.5)
     size_var: float = 0.12  # +/- fraction of person_size
     crowd_speed: float = 1.0
+    crowd_personal_space: float = 0.25
+    crowd_steering_strength: float = 1.0
     crowd_seed: int = 1
     shadows_enabled: bool = True
     shadow_style: str = "contact"  # "contact" or "cast"
+    master_shadows_enabled: bool = True
+    shadow_angle: float = 45.0
+    shadow_length: float = 100.0
+    shadow_sharpness: float = 100.0
+    shadow_offset: float = 0.0
     anim_fps: int = 12
-    anim_cycles: int = 4  # animation length in 12-frame walk cycles
+    anim_duration: float = 4.0
+    anim_cycles: InitVar[int | None] = None
     # dog (sits at the center of the image)
     dog_enabled: bool = True
     dog_size: float = 0.8  # world-unit height
@@ -147,6 +201,13 @@ class Params:
     background_images: tuple[str, ...] = ()  # empty uses the built-in texture
     custom_pedestrians: tuple[crowd.CustomPedestrian, ...] = ()
     camera_shift: float = 0.0  # camera-local up, as a percentage of zoom
+    building_settings: building_geometry.BuildingSettings = field(
+        default_factory=building_geometry.BuildingSettings)
+    buildings: tuple[building_geometry.BuildingInstance, ...] = ()
+
+    def __post_init__(self, anim_cycles):
+        if anim_cycles is not None:
+            self.anim_duration = anim_cycles * crowd.FRAME_COUNT / self.anim_fps
 
 
 def random_scene_params(params, rng=None):
@@ -164,7 +225,6 @@ def random_scene_params(params, rng=None):
     p.background_perspective = rng.choice((True, False))
     p.crowd_enabled = rng.choice((True, True, False))
     p.crowd_count = rng.randint(5, 24)
-    p.loop_pedestrians = rng.choice((True, True, False))
     p.crowd_seed = rng.randrange(1_000_000)
     p.shadows_enabled = rng.choice((True, True, False))
     p.shadow_style = rng.choice(("contact", "cast"))
@@ -258,16 +318,46 @@ def decode_pedestrians(raw):
     return tuple(pedestrians)
 
 
+def _migrate_timing(values):
+    values = dict(values)
+    legacy_cycles = values.pop("anim_cycles", None)
+    if "anim_duration" not in values:
+        fps = values.get("anim_fps", Params().anim_fps)
+        cycles = 4 if legacy_cycles is None else legacy_cycles
+        if type(fps) is not int or fps <= 0 or type(cycles) is not int or cycles <= 0:
+            raise ValueError("Legacy animation timing must use positive whole numbers.")
+        values["anim_duration"] = cycles * crowd.FRAME_COUNT / fps
+    return values
+
+
+def _migrate_settings(values):
+    values = _migrate_timing(values)
+    if "loop_pedestrians" in values:
+        if type(values.pop("loop_pedestrians")) is not bool:
+            raise ValueError("Invalid value for saved setting: loop_pedestrians")
+    return values
+
+
 def decode_params(values):
     if not isinstance(values, dict):
         raise ValueError("Saved defaults must be a JSON object.")
 
+    values = _migrate_settings(values)
     defaults = asdict(Params())
     settings = {"shadow_style": "cast"}
     for key, value in values.items():
         if key not in defaults:
             raise ValueError(f"Unknown saved setting: {key}")
         default = defaults[key]
+        if key == "building_settings":
+            settings[key] = building_geometry.BuildingSettings.from_dict(value)
+            continue
+        if key == "buildings":
+            if not isinstance(value, (list, tuple)):
+                raise ValueError("Saved buildings must be a list.")
+            settings[key] = tuple(building_geometry.BuildingInstance.from_dict(item)
+                                  for item in value)
+            continue
         if type(default) is bool:
             valid = type(value) is bool
         elif type(default) is int:
@@ -288,11 +378,15 @@ def decode_params(values):
             valid = isinstance(value, str)
         if not valid:
             raise ValueError(f"Invalid value for saved setting: {key}")
+        if key in WORLD_RANGES or key in SHADOW_RANGES:
+            low, high = (WORLD_RANGES | SHADOW_RANGES)[key]
+            if not low <= value <= high:
+                raise ValueError(f"{key} must be between {low} and {high}.")
         if key == "mode" and value not in ("single", "cross"):
             raise ValueError("Saved mode must be 'single' or 'cross'.")
         if key == "shadow_style" and value not in ("contact", "cast"):
             raise ValueError("Saved shadow style must be 'contact' or 'cast'.")
-        if key in ("road_color", "stripe_color"):
+        if key in ("road_color", "stripe_color", "sidewalk_color", "grass_color", "sky_color"):
             try:
                 ImageColor.getrgb(value)
             except ValueError as e:
@@ -303,10 +397,15 @@ def decode_params(values):
     return replace(Params(), **settings)
 
 
+def shot_frame_count(params):
+    return max(1, round(params.anim_duration * params.anim_fps))
+
+
 def save_defaults(params: Params):
     DEFAULTS_PATH.parent.mkdir(parents=True, exist_ok=True)
     values = asdict(params)
     del values["custom_pedestrians"]
+    del values["buildings"]
     DEFAULTS_PATH.write_text(
         json.dumps(values, indent=2) + "\n", encoding="utf-8")
 
@@ -333,7 +432,7 @@ class Project:
 
 def new_project(params):
     sequence = Sequence("Sequence1")
-    return Project(replace(params, custom_pedestrians=()), [sequence], sequence.id)
+    return Project(replace(params, custom_pedestrians=(), buildings=()), [sequence], sequence.id)
 
 
 def validate_sequence_name(name):
@@ -353,6 +452,14 @@ def validate_sequence_name(name):
 def validate_project_params(p):
     if p.shadow_style not in ("contact", "cast"):
         raise ValueError("Shadow style must be 'contact' or 'cast'.")
+    for key in ("sidewalks_enabled", "grass_enabled", "sky_enabled", "master_shadows_enabled"):
+        if type(getattr(p, key)) is not bool:
+            raise ValueError(f"{key} must be a boolean.")
+    for key in ("sidewalk_color", "grass_color", "sky_color"):
+        try:
+            ImageColor.getcolor(getattr(p, key), "RGB")
+        except (TypeError, ValueError) as e:
+            raise ValueError(f"Invalid color for saved setting: {key}") from e
     for spec in p.custom_pedestrians:
         if spec.side_walk_folder is not None:
             if (not isinstance(spec.side_walk_folder, str) or not spec.side_walk_folder.strip()
@@ -369,11 +476,13 @@ def validate_project_params(p):
         "camera_shift": (-75, 75),
         "stripe_width": (0.05, 3), "stripe_gap": (0.05, 3),
         "depth": (0.5, 15), "stripe_wobble": (0, 1),
+        **WORLD_RANGES, **SHADOW_RANGES,
         "background_zoom": (MIN_BACKGROUND_ZOOM, MAX_BACKGROUND_ZOOM),
         "crowd_count": (0, 100), "person_size": (MIN_PERSON_SIZE, MAX_PERSON_SIZE),
         "size_var": (0, 0.4), "crowd_speed": (0.25, 3),
-        "crowd_seed": (0, None), "anim_fps": (1, None),
-        "anim_cycles": (1, None), "dog_size": (0.2, 3),
+        "crowd_personal_space": (0, 2), "crowd_steering_strength": (0, 2),
+        "crowd_seed": (0, None), "anim_fps": (1, 60),
+        "anim_duration": (0.01, 3600), "dog_size": (0.2, 3),
         "dog_clearance": (0, 3), "dog_tilt": (0, 30), "dog_hold": (1, 6),
     }
     for key, (low, high) in ranges.items():
@@ -381,7 +490,30 @@ def validate_project_params(p):
         if not math.isfinite(value) or value < low or (high is not None and value > high):
             raise ValueError(f"{key} must be at least {low}"
                              + (f" and at most {high}." if high is not None else "."))
-    interaction_for(p)
+    interaction = interaction_for(p)
+    if not isinstance(p.building_settings, building_geometry.BuildingSettings):
+        raise ValueError("Invalid building settings.")
+    if not isinstance(p.buildings, tuple):
+        raise ValueError("Buildings must be a tuple of saved instances.")
+    if p.building_settings.enabled:
+        building_art.validate_assets()
+        settings = building_layout_settings(p)
+        building_geometry.validate_buildings(p.buildings, settings)
+        visible = visible_buildings(p)
+        for spec in p.custom_pedestrians:
+            if spec.route:
+                building_geometry.validate_route(
+                    tuple(crowd.road_point(p, *point) for point in spec.route),
+                    visible, settings, clearance=(spec.height or p.person_size) * .35,
+                    route_name=f"Pedestrian {spec.id} route")
+        if interaction is not None:
+            for name, route, clearance in (
+                    ("Dog-petting approach", interaction.route, interaction.height * .35),
+                    ("Dog-petting return", interaction.return_route, interaction.height * .35),
+                    ("Dog-follow path", interaction.dog_route, p.dog_size * .35)):
+                building_geometry.validate_route(
+                    tuple(crowd.road_point(p, *point) for point in route),
+                    visible, settings, clearance=clearance, route_name=name)
 
 
 def validate_backgrounds(params):
@@ -448,12 +580,22 @@ def load_project_file(path):
         raise ValueError("Unsupported or invalid CrossRoads project version.")
 
     def settings(raw):
+        if not isinstance(raw, dict):
+            raise ValueError("Project setups must contain every scene setting.")
+        raw = _migrate_settings(raw)
         keys = set(asdict(Params()))
-        if (not isinstance(raw, dict) or set(raw) - keys
+        if (set(raw) - keys
                 or keys - set(raw) - {"shadows_enabled", "shadow_style", "dog_blink",
                                       "background_animated", "stripes_animated",
                                       "custom_pedestrians", "camera_shift",
-                                      "loop_pedestrians"}):
+                                      "sidewalks_enabled",
+                                      "grass_enabled", "road_width", "sidewalk_width",
+                                      "slab_length", "sidewalk_color", "grass_color",
+                                      "curb_shadow", "sky_enabled", "sky_horizon",
+                                      "sky_color", "building_settings", "buildings",
+                                      "master_shadows_enabled", "shadow_angle",
+                                      "shadow_length", "shadow_sharpness", "shadow_offset",
+                                      "crowd_personal_space", "crowd_steering_strength"}):
             raise ValueError("Project setups must contain every scene setting.")
         p = decode_params(raw)
         validate_project_params(p)
@@ -533,6 +675,19 @@ def interaction_for(p, *, validate=True):
     return interaction
 
 
+def building_layout_settings(p):
+    return replace(p.building_settings, road_mode=p.mode, road_axis="y",
+                   road_width=p.road_width,
+                   sidewalk_width=p.sidewalk_width if p.sidewalks_enabled else 0.0)
+
+
+def visible_buildings(p):
+    if not p.building_settings.enabled:
+        return ()
+    cam = Camera(replace(p, angle=p.angle + crowd.road_rotation(p)), p.width, p.height)
+    return building_geometry.visible_buildings(p.buildings, (cam.sa, cam.ca))
+
+
 # ---------------------------------------------------------------- camera
 
 
@@ -596,6 +751,11 @@ class Camera:
         return min(best, far) + self.dist
 
 
+def _road_camera(p, cam):
+    return (Camera(replace(p, angle=p.angle + crowd.road_rotation(p)), cam.w, cam.h)
+            if crowd.road_rotation(p) else cam)
+
+
 def clip_near(poly, near):
     """Sutherland-Hodgman clip of a camera-space polygon against z >= near."""
     out = []
@@ -645,6 +805,29 @@ def _stripe_runs(p: Params, radius: float):
         if p.mode == "cross":
             for s, e in segs:
                 yield False, s, e
+
+
+def _crossing_runs(p, cam, *, motion=False):
+    """Share central and road-arm geometry between textured and motion renders."""
+    connected = bool(crowd.road_rotation(p))
+    bounded = connected or (not motion and (
+        p.sidewalks_enabled or p.grass_enabled or p.building_settings.enabled))
+    extent = p.road_width / math.sqrt(2) if connected else p.road_width / 2
+    for axis, start, end in _stripe_runs(p, cam.ground_radius()):
+        if bounded:
+            start, end = max(start, -extent), min(end, extent)
+        if end > start:
+            yield p, cam, axis, start, end, 0.0
+    if connected:
+        stripe_params = replace(p, mode="single")
+        road_cam = _road_camera(p, cam)
+        for _, start, end in _stripe_runs(stripe_params, road_cam.ground_radius()):
+            start, end = max(start, -p.road_width / 2), min(end, p.road_width / 2)
+            if end > start:
+                for axis in (True, False):
+                    for side in (-1, 1):
+                        yield (stripe_params, road_cam, axis, start, end,
+                               side * (p.road_width / 2 + p.depth / 2))
 
 
 def _stripe_drawing(p: Params, frame: int) -> int:
@@ -706,9 +889,13 @@ def _sketch_stripe(p: Params, along_x: bool, start: float, end: float,
 def walk_routes(p: Params) -> tuple[crowd.WalkRoute, ...]:
     """Keep both arms of each painted band on the same walking route."""
     bounds: dict[bool, tuple[float, float]] = {}
-    for along_x, start, end in _stripe_runs(p, p.zoom / 2):
-        lo, hi = bounds.get(along_x, (start, end))
-        bounds[along_x] = min(lo, start), max(hi, end)
+    connected_crossings = p.mode == "cross" and p.sidewalks_enabled
+    stripe_params = replace(p, mode="single") if connected_crossings else p
+    for along_x, start, end in _stripe_runs(stripe_params, p.zoom / 2):
+        axes = (True, False) if connected_crossings else (along_x,)
+        for axis in axes:
+            lo, hi = bounds.get(axis, (start, end))
+            bounds[axis] = min(lo, start), max(hi, end)
     return tuple(crowd.WalkRoute(along_x, lo, hi, p.depth / 2)
                  for along_x, (lo, hi) in bounds.items())
 
@@ -755,13 +942,111 @@ def _tiled_road_texture(road_color: str, image_path: str) -> Image.Image:
     return tiled
 
 
+def _ground_coordinates(cam: Camera, row: int, stop: int):
+    screen_x = (np.arange(cam.w, dtype=np.float64) + 0.5 - cam.w / 2) / cam.focal
+    v = (cam.h / 2 - np.arange(row, stop)[:, None] - 0.5) / cam.focal
+    denominator = -cam.fwd[2] - v * cam.up[2]
+    ray_scale = np.full_like(denominator, cam.dist * 60)
+    np.divide(cam.pos[2], denominator, out=ray_scale, where=denominator > 1e-9)
+    ray_scale = np.minimum(ray_scale, cam.dist * 60)
+    scene_x = ray_scale * screen_x
+    scene_y = cam.pos[1] + ray_scale * (v * cam.up[1] + cam.fwd[1])
+    return (scene_x * cam.ca + scene_y * cam.sa,
+            -scene_x * cam.sa + scene_y * cam.ca)
+
+
+def _sidewalk_region(p: Params, x, y):
+    distance = np.abs(x) - p.road_width / 2
+    if p.mode == "cross":
+        distance = np.minimum(distance, np.abs(y) - p.road_width / 2)
+    return (distance > 0) & (distance < p.sidewalk_width)
+
+
+def _world_masks(p: Params, x, y):
+    dx, dy = np.abs(x) - p.road_width / 2, np.abs(y) - p.road_width / 2
+    distance = np.minimum(dx, dy) if p.mode == "cross" else dx
+    road = distance <= 0
+    sidewalk = _sidewalk_region(p, x, y) if p.sidewalks_enabled else np.zeros_like(road)
+    grass_edge = p.sidewalk_width if p.sidewalks_enabled else 0
+    grass = (distance >= grass_edge) & ~road if p.grass_enabled else np.zeros_like(road)
+
+    # Evaluate cut-out slabs per pixel, so distant ground never needs an unbounded slab list.
+    gap = 0.025 * min(p.sidewalk_width, p.slab_length)
+    if p.mode == "cross":
+        vertical = dx <= dy
+        across = np.where(vertical, dx, dy)
+        along = np.where(vertical, dy, dx) - p.sidewalk_width
+        side = np.where(vertical, np.sign(x), np.sign(y))
+    else:
+        across, along, side = dx, y, np.sign(x)
+    index = np.floor(along / p.slab_length)
+    phase = along / p.slab_length - index
+    edge = gap * (1.2 + 0.35 * np.sin(index * 2.17 + phase * 6.28 + side))
+    seam = gap * (1.2 + 0.35 * np.sin(across / p.sidewalk_width * 6.28 + index + side))
+    slabs = (sidewalk & (across > edge) & (across < p.sidewalk_width - edge)
+             & (phase * p.slab_length > seam)
+             & ((1 - phase) * p.slab_length > seam))
+    if p.mode == "cross":
+        corner = (dx < p.sidewalk_width) & (dy < p.sidewalk_width)
+        corner_slab = (sidewalk & (dx > gap) & (dy > gap)
+                       & (dx < p.sidewalk_width - gap) & (dy < p.sidewalk_width - gap))
+        slabs = np.where(corner, corner_slab, slabs)
+    return road, sidewalk, slabs, grass
+
+
+def _draw_world(p: Params, image: Image.Image, cam: Camera):
+    cam = _road_camera(p, cam)
+    output = np.array(image)
+    road_mask = np.empty((cam.h, cam.w), dtype=np.uint8)
+    sidewalk_color = np.array(ImageColor.getcolor(p.sidewalk_color, "RGB"), dtype=np.float32)
+    grass_color = np.array(ImageColor.getcolor(p.grass_color, "RGB"), dtype=np.float32)
+    show_curb_shadow = p.master_shadows_enabled and p.sidewalks_enabled and p.curb_shadow > 0
+    direction = crowd.shadow_direction(p.shadow_angle - crowd.road_rotation(p))
+    offset_x = 0.08 * direction[0] * (p.shadow_length / 100)
+    offset_y = 0.08 * direction[1] * (p.shadow_length / 100)
+    soft_shadow = None
+    if show_curb_shadow and p.shadow_sharpness < 100:
+        shadow_mask = np.empty((cam.h, cam.w), dtype=np.uint8)
+        for row in range(0, cam.h, 32):
+            stop = min(row + 32, cam.h)
+            x, y = _ground_coordinates(cam, row, stop)
+            shadow_mask[row:stop] = (
+                _sidewalk_region(p, x - offset_x, y - offset_y)
+                & ~_sidewalk_region(p, x, y)) * 255
+        soft_shadow = np.asarray(crowd.soften_shadow(Image.fromarray(shadow_mask), p.shadow_sharpness))
+    for row in range(0, cam.h, 32):
+        stop = min(row + 32, cam.h)
+        x, y = _ground_coordinates(cam, row, stop)
+        road, sidewalk, slabs, grass = _world_masks(p, x, y)
+        source = output[row:stop].astype(np.float32)
+        luminance = source @ np.array((0.299, 0.587, 0.114), dtype=np.float32)
+        shade = (0.45 + 0.7 * luminance / 255)[..., None]
+        surface = source.copy()
+        surface[grass] = (shade * grass_color)[grass]
+        surface[sidewalk] = (shade * sidewalk_color * 0.6)[sidewalk]
+        if show_curb_shadow:
+            if soft_shadow is None:
+                shadow = _sidewalk_region(p, x - offset_x, y - offset_y) & ~sidewalk
+                surface[shadow] *= 1 - p.curb_shadow
+            else:
+                shadow = soft_shadow[row:stop].astype(np.float32) / 255
+                shadow[sidewalk] = 0
+                surface *= (1 - p.curb_shadow * shadow[..., None])
+        surface[slabs] = (shade * sidewalk_color)[slabs]
+        output[row:stop] = np.clip(np.rint(surface), 0, 255).astype(np.uint8)
+        if p.mode == "cross" and not p.sidewalks_enabled:
+            # Each crossing spans its road, not the infinite perpendicular road arm.
+            road = road & (np.maximum(np.abs(x), np.abs(y)) <= p.road_width / 2)
+        road_mask[row:stop] = road.astype(np.uint8) * 255
+    return Image.fromarray(output), Image.fromarray(road_mask)
+
+
 def _draw_perspective_road(p: Params, texture: Image.Image, source_width: int,
                            width: int, height: int, cam: Camera,
                            drawing: int, zoom: float) -> Image.Image:
     source = np.asarray(texture, dtype=np.uint8)
     source_height, texture_width = source.shape[:2]
     output = np.empty((height, width, 3), dtype=np.uint8)
-    screen_x = (np.arange(width, dtype=np.float64) + 0.5 - width / 2) / cam.focal
     scale = source_width / (p.zoom * zoom)
     wobble = min(1.0, max(0.0, p.stripe_wobble))
     angle = math.radians((drawing * BACKGROUND_TURN_DEG) % 360) if wobble else 0.0
@@ -772,16 +1057,7 @@ def _draw_perspective_road(p: Params, texture: Image.Image, source_width: int,
 
     for row in range(0, height, 4):
         stop = min(row + 4, height)
-        v = (cam.h / 2 - np.arange(row, stop)[:, None] - 0.5) / cam.focal
-        denominator = -cam.fwd[2] - v * cam.up[2]
-        ray_scale = np.full_like(denominator, cam.dist * 60)
-        np.divide(cam.pos[2], denominator, out=ray_scale,
-                  where=denominator > 1e-9)
-        ray_scale = np.minimum(ray_scale, cam.dist * 60)
-        scene_x = ray_scale * screen_x
-        scene_y = cam.pos[1] + ray_scale * (v * cam.up[1] + cam.fwd[1])
-        world_x = scene_x * cam.ca + scene_y * cam.sa
-        world_y = -scene_x * cam.sa + scene_y * cam.ca
+        world_x, world_y = _ground_coordinates(cam, row, stop)
         texture_x = texture_width / 2 + scale * (
             ca * world_x + sa * world_y + dx)
         texture_y = source_height / 2 - scale * (
@@ -872,6 +1148,29 @@ def render(p: Params, width=None, height=None, supersample=3, *, frame: int = 0)
     stripe_drawing, road_drawing, image_index = _background_key(p, frame)
     image_path = p.background_images[image_index] if p.background_images else str(ROAD_TEXTURE)
     img = _draw_road(p, sw, shh, road_drawing, image_path, cam)
+    if p.sky_enabled:
+        sky_height = round(shh * p.sky_horizon / 100)
+        if sky_height:
+            source = _road_texture(p.road_color, image_path)
+            scale = max(sw / source.width, sky_height / source.height)
+            resized = source.resize(
+                (max(1, round(source.width * scale)),
+                 max(1, round(source.height * scale))),
+                Image.Resampling.BICUBIC,
+            )
+            left = (resized.width - sw) // 2
+            top = (resized.height - sky_height) // 2
+            sky_pixels = np.array(resized.crop(
+                (left, top, left + sw, top + sky_height))).astype(np.float32)
+            luminance = sky_pixels @ np.array((0.299, 0.587, 0.114), dtype=np.float32)
+            shade = (0.45 + 0.7 * luminance / 255)[..., None]
+            color = np.array(ImageColor.getcolor(p.sky_color, "RGB"), dtype=np.float32)
+            sky_pixels = np.clip(np.rint(shade * color), 0, 255).astype(np.uint8)
+            sky = Image.fromarray(sky_pixels)
+    world = road_mask = None
+    if p.sidewalks_enabled or p.grass_enabled or p.building_settings.enabled:
+        img, road_mask = _draw_world(p, img, cam)
+        world = img.copy()
     draw = ImageDraw.Draw(img)
     road = ImageColor.getcolor(p.road_color, "RGB")
     graphite = 28 if sum(road) >= 180 else 143
@@ -879,12 +1178,12 @@ def render(p: Params, width=None, height=None, supersample=3, *, frame: int = 0)
                    for strength in (0.65, 0.40))
     stroke_width = max(1, round(sw / 540))
     h = p.depth / 2
-    for along_x, start, end in _stripe_runs(p, cam.ground_radius()):
+    for stripe_params, stripe_cam, along_x, start, end, offset in _crossing_runs(p, cam):
         unit = min(end - start, p.depth, p.stripe_gap)
         pad = 0.5 * unit
-        bounds = _project_polygon(cam, [
-            (start - pad, -h - pad), (end + pad, -h - pad),
-            (end + pad, h + pad), (start - pad, h + pad),
+        bounds = _project_polygon(stripe_cam, [
+            (start - pad, offset - h - pad), (end + pad, offset - h - pad),
+            (end + pad, offset + h + pad), (start - pad, offset + h + pad),
         ], along_x)
         if not bounds:
             continue
@@ -892,16 +1191,385 @@ def render(p: Params, width=None, height=None, supersample=3, *, frame: int = 0)
         if (max(xs) < -stroke_width or min(xs) > sw + stroke_width or
                 max(ys) < -stroke_width or min(ys) > shh + stroke_width):
             continue
-        polygon, strokes = _sketch_stripe(p, along_x, start, end, unit, stripe_drawing)
+        polygon, strokes = _sketch_stripe(stripe_params, along_x, start, end, unit, stripe_drawing)
         for points, light in strokes:
-            _draw_stroke(draw, cam, points, along_x, pencil[light],
+            _draw_stroke(draw, stripe_cam, [(x, y + offset) for x, y in points], along_x, pencil[light],
                          max(1, stroke_width // 2) if light else stroke_width)
-        pts = _project_polygon(cam, polygon, along_x)
+        pts = _project_polygon(stripe_cam, [(x, y + offset) for x, y in polygon], along_x)
         if len(pts) >= 3:
             draw.polygon(pts, fill=p.stripe_color)
+    if world is not None:
+        img = Image.composite(img, world, road_mask)
+    if p.sky_enabled and sky_height:
+        img.paste(sky, (0, 0))
     if supersample > 1:
         img = img.resize((width, height), Image.LANCZOS)
     return img
+
+
+def _prepare_world_routes(p, people, dog, interaction, cam):
+    cam = _road_camera(p, cam)
+    buildings = visible_buildings(p)
+    settings = building_layout_settings(p)
+    half_road = p.road_width / 2
+    for index, person in enumerate(people):
+        step = person.rate / crowd.FRAME_COUNT * crowd.STRIDE_FACTOR * person.height
+        clearance = person.height * .35 + step
+        building_clearance = (min(clearance, p.sidewalk_width * .45)
+                              if p.sidewalks_enabled else clearance)
+        rectangles = []
+        for building in buildings:
+            left, bottom, right, top = building_geometry.building_footprint(building, settings)
+            rectangles.append((left - building_clearance, bottom - building_clearance,
+                               right + building_clearance, top + building_clearance))
+        building_rectangles = tuple(rectangles)
+        if dog is not None and dog.clearance > 0:
+            if interaction is None:
+                radius = dog.clearance + person.height * .35 + step
+                dog_x, dog_y = crowd.road_point(p, dog.x, dog.y)
+                rectangles.append((dog_x - radius, dog_y - radius,
+                                   dog_x + radius, dog_y + radius))
+            else:
+                for route, radius in (
+                        (interaction.route, interaction.height * .35),
+                        (interaction.dog_route, max(dog.clearance, dog.height * .5))):
+                    radius += person.height * .35 + step
+                    for a, b in zip(route, route[1:]):
+                        a, b = crowd.road_point(p, *a), crowd.road_point(p, *b)
+                        rectangles.append((min(a[0], b[0]) - radius,
+                                           min(a[1], b[1]) - radius,
+                                           max(a[0], b[0]) + radius,
+                                           max(a[1], b[1]) + radius))
+        rng = random.Random(f"{p.crowd_seed}:world-route:{index}")
+        edge = (half_road + p.sidewalk_width / 2 if p.sidewalks_enabled
+                else max(half_road * .5, half_road - clearance - .05))
+        axes = (True, False) if p.mode == "cross" else (True,)
+
+        def point(along_x, along, side):
+            return (along, side) if along_x else (side, along)
+
+        def sprite_box(position):
+            _, x, y, height = crowd._walker_projection(cam, *position, person.height)
+            scale = height / person.frames[0].height
+            return crowd._any_look_box(person.frames[0], person.anchor, x, y, scale)
+
+        def endpoint(axis, along, side, direction):
+            # Stop shortly after leaving the frame; a horizon-facing sidewalk
+            # may never leave it, so avoid an extremely long invisible route.
+            increment = max(.25, p.zoom / 32)
+            limit = max(p.zoom * 3, p.road_width + p.depth + p.sidewalk_width)
+            current = point(axis, along, side)
+            seen_visible = not crowd._outside(cam, sprite_box(current))
+            for n in range(1, math.ceil(limit / increment) + 1):
+                if p.sidewalks_enabled:
+                    candidate = point(axis, along, side + direction * n * increment)
+                else:
+                    extension = along + direction * n * increment
+                    if p.grass_enabled or p.building_settings.enabled:
+                        extension = max(-half_road, min(extension, half_road))
+                    candidate = point(axis, extension, side)
+                if math.dist(current, candidate) < 1e-8:
+                    break
+                if not building_paths.route_clear((current, candidate), rectangles):
+                    break
+                current = candidate
+                outside = crowd._outside(cam, sprite_box(current))
+                # An offscreen crossing endpoint can lead into a visible sidewalk.
+                if seen_visible and outside:
+                    break
+                seen_visible |= not outside
+            return current
+
+        candidates = []
+
+        def add(route, crossing=False, central=False, dog_bypass=False, preferred_lane=False):
+            route_rectangles = building_rectangles if dog_bypass else rectangles
+            clean = []
+            for position in route:
+                if not clean or math.dist(clean[-1], position) > 1e-8:
+                    clean.append(position)
+            if p.sidewalks_enabled and p.mode == "cross" and len(clean) >= 2:
+                for at_start in (True, False):
+                    position = clean[0] if at_start else clean[-1]
+                    if crowd._outside(cam, sprite_box(position)):
+                        continue
+                    sx, sy = math.copysign(1, position[0]), math.copysign(1, position[1])
+                    corner = (sx * edge, sy * edge)
+                    exits = (endpoint(False, corner[1], corner[0], sx),
+                             endpoint(True, corner[0], corner[1], sy))
+                    extensions = []
+                    for end in exits:
+                        extension = tuple(dict.fromkeys((position, corner, end)))
+                        if (crowd._outside(cam, sprite_box(end))
+                                and building_paths.route_clear(extension, route_rectangles)
+                                and crowd.route_walkable(p, extension)):
+                            extensions.append(extension)
+                    if extensions:
+                        extension = min(extensions, key=lambda points: crowd.route_distances(points)[-1])
+                        if at_start:
+                            clean = list(reversed(extension[1:])) + clean
+                        else:
+                            clean.extend(extension[1:])
+            if (len(clean) < 2 or not building_paths.route_clear(clean, route_rectangles)
+                    or not crowd.route_walkable(p, clean)):
+                return
+            if dog_bypass:
+                radius = dog.clearance + step
+                dog_bounds = (dog.x - radius, dog.y - radius,
+                              dog.x + radius, dog.y + radius)
+                scene_route = tuple(crowd.scene_point(p, *position) for position in clean)
+                if not building_paths.route_clear(scene_route, (dog_bounds,)):
+                    return
+            distances = crowd.route_distances(clean)
+            samples = []
+            crossing_samples = []
+            for i, (start, end) in enumerate(zip(clean, clean[1:])):
+                length = distances[i + 1] - distances[i]
+                count = max(1, math.ceil(length / .25))
+                for j in range(count):
+                    fraction = (j + .5) / count
+                    position = (start[0] + (end[0] - start[0]) * fraction,
+                                start[1] + (end[1] - start[1]) * fraction)
+                    box = sprite_box(position)
+                    if not crowd._outside(cam, box):
+                        distance = distances[i] + length * fraction
+                        x, y, width, height = box
+                        fully_visible = x >= 0 and y >= 0 and x + width <= cam.w and y + height <= cam.h
+                        samples.append((distance, fully_visible))
+                        along, lateral = position if axis else position[::-1]
+                        if (abs(along) <= half_road and
+                                (crossing and p.sidewalks_enabled or abs(lateral) <= p.depth / 2)):
+                            crossing_samples.append((distance, fully_visible))
+            if crossing_samples and (crossing or not p.sidewalks_enabled):
+                samples = crossing_samples
+            fully_visible_samples = [distance for distance, fully_visible in samples if fully_visible]
+            samples = fully_visible_samples or [distance for distance, _ in samples]
+            candidates.append((tuple(clean), distances[-1], samples,
+                               crossing and bool(crossing_samples), central, preferred_lane))
+
+        if crowd.central_crossing_extent(p):
+            axis = True
+            for direction in (-1, 1):
+                first = (-edge, -direction * edge)
+                last = (edge, direction * edge)
+                for first_axis in (True, False):
+                    for last_axis in (True, False):
+                        first_end = (endpoint(True, first[0], first[1], -direction)
+                                     if first_axis else endpoint(False, first[1], first[0], -1))
+                        last_end = (endpoint(True, last[0], last[1], direction)
+                                    if last_axis else endpoint(False, last[1], last[0], 1))
+                        add((first_end, first, last, last_end), crossing=True, central=True)
+                        if dog is not None and dog.clearance > 0 and interaction is None:
+                            bend = dog.clearance + person.height * .15 + step
+                            if bend < p.depth / 2:
+                                along_x = direction < 0
+                                dog_along, dog_side = ((dog.x, dog.y) if along_x
+                                                       else (dog.y, dog.x))
+                                for side in (-1, 1):
+                                    scene_bends = (
+                                        point(along_x, dog_along - bend, 0),
+                                        point(along_x, dog_along - bend, dog_side + side * bend),
+                                        point(along_x, dog_along + bend, dog_side + side * bend),
+                                        point(along_x, dog_along + bend, 0))
+                                    bends = tuple(crowd.road_point(p, *position)
+                                                  for position in scene_bends)
+                                    add((first_end, first, *bends, last, last_end),
+                                        crossing=True, central=True, dog_bypass=True)
+
+        if p.sidewalks_enabled and p.mode == "cross":
+            axis = True
+            for sx in (-1, 1):
+                for sy in (-1, 1):
+                    corner = (sx * edge, sy * edge)
+                    add((endpoint(False, corner[1], corner[0], sx), corner,
+                         endpoint(True, corner[0], corner[1], sy)))
+
+        for axis in axes:
+            if p.mode == "cross" and p.sidewalks_enabled:
+                lanes = [side * (half_road + min(p.depth, p.sidewalk_width) / 2)
+                         for side in (-1, 1)]
+            else:
+                lanes = [person.lane, -person.lane, 0.0]
+                if p.sidewalks_enabled:
+                    lanes.extend((-p.depth * .45, p.depth * .45))
+                    if p.mode == "single":
+                        limit = max(0.0, p.depth / 2 - person.height * .15)
+                        lanes = [max(-limit, min(lane, limit)) for lane in lanes]
+            for lane_index, lane in enumerate(lanes):
+                # The two sidewalks continue away from the intersection in
+                # cross mode; single-road sidewalks extend in both directions.
+                directions = ((-1, 1) if p.mode != "cross" or not p.sidewalks_enabled
+                              else ((1,) if lane > 0 else (-1,)))
+                for first_direction in directions:
+                    for last_direction in directions:
+                        first = point(axis, -edge, lane)
+                        last = point(axis, edge, lane)
+                        first_end = endpoint(axis, -edge, lane, first_direction)
+                        last_end = endpoint(axis, edge, lane, last_direction)
+                        preferred_lane = (p.mode == "single" and p.sidewalks_enabled
+                                          and dog is not None and dog.clearance > 0
+                                          and interaction is None and lane_index == 0)
+                        add((first_end, first, last, last_end), crossing=True,
+                            preferred_lane=preferred_lane)
+                        if preferred_lane and not building_paths.route_clear((first, last), rectangles):
+                            dog_along, dog_side = ((dog_x, dog_y) if axis else (dog_y, dog_x))
+                            bypass = dog.clearance + step + 1e-4
+                            limit = max(0.0, p.depth / 2 - person.height * .15)
+                            for side in (-1, 1):
+                                passing_lane = dog_side + side * bypass
+                                if abs(passing_lane) > limit:
+                                    continue
+                                bends = (point(axis, dog_along - bypass, lane),
+                                         point(axis, dog_along - bypass, passing_lane),
+                                         point(axis, dog_along + bypass, passing_lane),
+                                         point(axis, dog_along + bypass, lane))
+                                add((first_end, first, *bends, last, last_end),
+                                    crossing=True, dog_bypass=True, preferred_lane=True)
+            if p.sidewalks_enabled:
+                for side in (-1, 1):
+                    if p.mode == "cross":
+                        for direction in (-1, 1):
+                            lane = direction * (half_road + p.sidewalk_width / 2)
+                            join = point(axis, side * edge, lane)
+                            add((join, endpoint(axis, side * edge, lane, direction)))
+                    else:
+                        add((endpoint(axis, side * edge, 0, -1),
+                             endpoint(axis, side * edge, 0, 1)))
+            else:
+                # If an obstacle blocks the crossing, approach it from one
+                # side and return rather than detouring through a building.
+                for side in (-1, 1):
+                    for lane in (person.lane, -person.lane, 0.0):
+                        join = point(axis, side * edge, lane)
+                        if not building_paths.route_clear((join,), rectangles):
+                            continue
+                        nearest = join
+                        for n in range(1, 65):
+                            candidate = point(axis, side * edge * (1 - n / 64), lane)
+                            if not building_paths.route_clear((nearest, candidate), rectangles):
+                                break
+                            nearest = candidate
+                        add((endpoint(axis, side * edge, lane, -1), join, nearest, join,
+                             endpoint(axis, side * edge, lane, 1)))
+
+        if not candidates:
+            raise ValueError("No automatic pedestrian route has enough building and dog clearance.")
+        visible_candidates = [candidate for candidate in candidates if candidate[2]]
+        choices = visible_candidates or candidates
+        if p.sidewalks_enabled:
+            # Alternatives share the same space; count the best visible route,
+            # not duplicate alternatives or their invisible extensions.
+            crossing_capacity = max((len(candidate[2]) for candidate in choices
+                                     if candidate[3]), default=0)
+            sidewalk_capacity = max((len(candidate[2]) for candidate in choices
+                                     if not candidate[3]), default=0)
+            total_capacity = crossing_capacity + sidewalk_capacity
+            if total_capacity == 0:
+                raise ValueError("No automatic pedestrian route is visible; adjust the camera.")
+            crossing_count = round(len(people) * crossing_capacity / total_capacity)
+            if crossing_capacity and sidewalk_capacity and len(people) > 1:
+                crossing_count = max(1, min(len(people) - 1, crossing_count))
+            crossing = index < crossing_count
+            preferred = [candidate for candidate in choices if candidate[3] == crossing]
+            choices = preferred or choices
+            if crowd.road_rotation(p) and crossing:
+                preferred = [candidate for candidate in choices
+                             if candidate[4] == (index % 4 == 0)]
+                choices = preferred or choices
+            for require_both in (False, True):
+                hidden_exits = [candidate for candidate in choices
+                                if (all if require_both else any)(
+                                    crowd._outside(cam, sprite_box(end))
+                                    for end in (candidate[0][0], candidate[0][-1]))]
+                choices = hidden_exits or choices
+            preferred = [candidate for candidate in choices if candidate[5]]
+            choices = preferred or choices
+        route, length, samples, _, _, _ = rng.choice(choices)
+        route = tuple(crowd.scene_point(p, *point) for point in route)
+        person.set_detour(route + tuple(reversed(route[:-1])))
+        if samples:
+            distance = rng.choice(samples)
+            if rng.randrange(2):
+                distance = 2 * length - distance
+            person.offset = distance + step
+
+
+def _building_fragments(p, cam, frame):
+    cam = _road_camera(p, cam)
+    settings = p.building_settings
+    fragments = []
+    camera_x = cam.pos[0] * cam.ca + cam.pos[1] * cam.sa
+    camera_y = -cam.pos[0] * cam.sa + cam.pos[1] * cam.ca
+    normals = {"north": (0.0, 1.0), "south": (0.0, -1.0),
+               "east": (1.0, 0.0), "west": (-1.0, 0.0)}
+
+    def add(texture, top_left, top_right, bottom_left):
+        fragment = building_render.project_surface(cam, texture, top_left, top_right, bottom_left)
+        if fragment is not None:
+            fragments.append(fragment)
+
+    for building in visible_buildings(p):
+        nx, ny = normals[building.facing]
+        ux, uy = -ny, nx
+        dx, dy = camera_x - building.x, camera_y - building.y
+        front_visible = dx * nx + dy * ny > 1e-9
+        side_dot = dx * ux + dy * uy
+        frame_index = (building.wall_phase +
+                       (frame // settings.boil_hold if settings.wall_boil else 0)) % 3
+        tint = None if building.wall_original else building.wall_color
+        if tint is None and not building.wall_original and settings.wall_tint_enabled:
+            tint = settings.wall_color
+        rgb = ImageColor.getcolor(tint, "RGB") if tint is not None else None
+        half_depth = settings.depth / 2
+        half_width = half_depth if building.corner else settings.front_width / 2
+        corner_side = None
+        if building.corner:
+            sx, sy = normals[building_geometry.building_facings(building)[1]]
+            corner_side = 1 if sx * ux + sy * uy > 0 else -1
+        front = (building.x + nx * half_depth, building.y + ny * half_depth)
+        back = (building.x - nx * half_depth, building.y - ny * half_depth)
+
+        def corner(center, side, height):
+            return (center[0] + ux * half_width * side,
+                    center[1] + uy * half_width * side, height)
+
+        heights = [(0.0, settings.ground_floor_height)]
+        for index in range(building.upper_floors):
+            low = settings.ground_floor_height + index * settings.upper_floor_height
+            heights.append((low, low + settings.upper_floor_height))
+        for index, (low, high) in enumerate(heights):
+            kind = "ground" if index == 0 else "upper"
+            if front_visible:
+                texture = building_art.compose_floor(
+                    kind, frame_index, feature=building.ground_feature if index == 0 else 0,
+                    window_style=building.window_style, window_layout=building.window_layout,
+                    wall_tint=rgb)
+                add(texture, corner(front, -1, high), corner(front, 1, high),
+                    corner(front, -1, low))
+            if abs(side_dot) > 1e-9:
+                side = 1 if side_dot > 0 else -1
+                if side == corner_side:
+                    texture = building_art.compose_floor(
+                        kind, frame_index, feature=building.ground_feature if index == 0 else 0,
+                        window_style=building.window_style, window_layout=building.window_layout,
+                        wall_tint=rgb)
+                else:
+                    texture = building_art.load_wall(kind, "side", frame_index, wall_tint=rgb)
+                add(texture, corner(front, side, high), corner(back, side, high),
+                    corner(front, side, low))
+        top = heights[-1][1]
+        roof = Image.new("RGBA", (1, 1), (128, 128, 128, 255))
+        add(roof, corner(front, -1, top), corner(front, 1, top), corner(back, -1, top))
+        if front_visible:
+            line = building_art.roofline_asset(building.roofline)
+            add(line, corner(front, -1, top + settings.roofline_height),
+                corner(front, 1, top + settings.roofline_height), corner(front, -1, top))
+        if corner_side is not None and side_dot * corner_side > 1e-9:
+            line = building_art.roofline_asset(building.roofline)
+            add(line, corner(front, corner_side, top + settings.roofline_height),
+                corner(back, corner_side, top + settings.roofline_height),
+                corner(front, corner_side, top))
+    return tuple(fragments)
 
 
 class ShotRenderer:
@@ -911,22 +1579,42 @@ class ShotRenderer:
         self.height = height or params.height
         self.supersample = supersample
         self.cam = Camera(self.p, self.width, self.height)
+        self.route_cam = Camera(self.p, self.p.width, self.p.height)
+        if self.p.building_settings.enabled:
+            validate_project_params(self.p)
         self.dog = make_dog(self.p)
-        self.people = (crowd.make_crowd(self.p, walk_routes(self.p), self.cam,
+        self.people = (crowd.make_crowd(self.p, walk_routes(self.p), self.route_cam,
                                        self.dog.obstacle() if self.dog else None)
                        if self.p.crowd_enabled and self.p.crowd_count > 0 else [])
         self.custom = [crowd.CustomWalker(spec, spec.height or self.p.person_size, self.p.anim_fps)
                        for spec in self.p.custom_pedestrians if spec.route]
         self.interaction = interaction_for(self.p)
+        if self.people and (self.p.sidewalks_enabled or self.p.grass_enabled
+                            or self.p.building_settings.enabled):
+            _prepare_world_routes(self.p, self.people, self.dog, self.interaction, self.route_cam)
+        for person in self.people:
+            crowd.prepare_traversals(person, self.route_cam, self.p.crowd_personal_space)
         for walker in self.custom:
             if self.interaction is not None and walker.spec.pet_dog:
                 walker.interaction = self.interaction
                 walker.pet_hold = self.p.dog_hold
+        layout = building_layout_settings(self.p)
+        rectangles = tuple(building_geometry.building_footprint(building, layout)
+                          for building in visible_buildings(self.p))
+        self.simulation = crowd_simulation.CrowdSimulation(
+            self.p, self.people, self.custom, self.dog, self.interaction, rectangles)
         self.editor = editor
         self.background = None
         self.background_key = None
+        self.motion_background = None
+        self.building_rectangles = rectangles
+        self._building_key = None
+        self._building_fragments = ()
 
     def frame(self, number):
+        self.simulation.advance(number)
+        self.simulation.visible_count(
+            number, self.cam, self.p.crowd_count if self.p.crowd_enabled else 0)
         key = _background_key(self.p, number)
         if self.background is None or key != self.background_key:
             self.background = render(self.p, self.width, self.height,
@@ -936,18 +1624,141 @@ class ShotRenderer:
 
     def compose(self, background, number):
         image = background.copy()
+        if self.p.building_settings.enabled:
+            settings = self.p.building_settings
+            key = ((number // settings.boil_hold) % 3 if settings.wall_boil else 0,
+                   building_art.asset_signature())
+            if key != self._building_key:
+                self._building_fragments = _building_fragments(self.p, self.cam, number)
+                self._building_key = key
         crowd.draw_frame(image, self.cam, self.people, number, self.dog,
-                         shadows=self.p.shadows_enabled, shadow_style=self.p.shadow_style,
+                         shadows=self.p.master_shadows_enabled and self.p.shadows_enabled,
+                         shadow_style=self.p.shadow_style,
                          shadow_hold=self.p.dog_hold, custom=self.custom, allow_missing=self.editor,
-                         loop_pedestrians=self.p.loop_pedestrians)
+                         building_fragments=self._building_fragments,
+                         shadow_angle=self.p.shadow_angle, shadow_length=self.p.shadow_length,
+                         shadow_sharpness=self.p.shadow_sharpness,
+                         shadow_offset=self.p.shadow_offset)
+        return image
+
+    def motion_poses(self, number, cancelled=None):
+        self.simulation.advance(number, cancelled)
+        return tuple(self.simulation.pose(index, number)
+                     for index in range(self.simulation.count))
+
+    def motion_trails(self, number, cancelled=None):
+        trails = [[] for _ in self.people]
+        if number <= 0 or not self.people:
+            return trails
+        start = max(0, number - 2 * self.p.anim_fps)
+        previous = [None] * len(self.people)
+        for frame in range(start, number + 1):
+            if cancelled is not None and cancelled.is_set():
+                raise InterruptedError("Motion preview cancelled.")
+            poses = self.motion_poses(frame, cancelled)
+            for index, person in enumerate(self.people):
+                pose = poses[index]
+                camera_point = self.cam.to_cam(pose[0], pose[1])
+                if camera_point[2] <= self.cam.near:
+                    previous[index] = None
+                    continue
+                point = self.cam.project(camera_point)
+                generation = person.appearance_generation(frame)
+                prior = previous[index]
+                if (prior is not None and prior[1] == generation
+                        and frame - prior[0] == 1):
+                    trails[index].append((prior[2], point))
+                previous[index] = (frame, generation, point)
+        return trails
+
+    def _motion_background(self):
+        if self.motion_background is not None:
+            return self.motion_background
+        image = Image.new("RGB", (self.width, self.height), (83, 89, 101))
+        pixels = np.asarray(image).copy()
+        road_cam = _road_camera(self.p, self.cam)
+        x, y = _ground_coordinates(road_cam, 0, self.height)
+        road, sidewalk, slabs, grass = _world_masks(self.p, x, y)
+        pixels[road] = ImageColor.getrgb(self.p.road_color)
+        if self.p.sidewalks_enabled:
+            pixels[sidewalk] = ImageColor.getrgb(self.p.sidewalk_color)
+            pixels[slabs] = tuple(
+                min(255, int(color * 1.12))
+                for color in ImageColor.getrgb(self.p.sidewalk_color))
+        if self.p.grass_enabled:
+            pixels[grass] = ImageColor.getrgb(self.p.grass_color)
+        image = Image.fromarray(pixels)
+        draw = ImageDraw.Draw(image)
+        settings = building_layout_settings(self.p)
+        for building in visible_buildings(self.p):
+            left, bottom, right, top = building_geometry.building_footprint(building, settings)
+            camera_polygon = clip_near([
+                road_cam.to_cam(x, y)
+                for x, y in ((left, bottom), (right, bottom),
+                             (right, top), (left, top))
+            ], self.cam.near)
+            polygon = [self.cam.project(point) for point in camera_polygon]
+            if len(polygon) >= 3:
+                draw.polygon(polygon, fill="#666b74", outline="#34383f")
+        before_stripes = image.copy()
+        for _, stripe_cam, along_x, start, end, offset in _crossing_runs(self.p, self.cam, motion=True):
+            half = self.p.depth / 2
+            polygon = _project_polygon(stripe_cam, [
+                (start, offset - half), (end, offset - half),
+                (end, offset + half), (start, offset + half),
+            ], along_x)
+            if len(polygon) >= 3:
+                draw.polygon(polygon, fill=self.p.stripe_color)
+        if crowd.road_rotation(self.p):
+            image = Image.composite(image, before_stripes, Image.fromarray(road.astype(np.uint8) * 255))
+        self.motion_background = image
+        return image
+
+    def motion_frame(self, number, detail="Arrows", trails=False, cancelled=None):
+        if detail not in ("Arrows", "Simple bodies"):
+            raise ValueError(f"Unknown motion preview detail: {detail}")
+        background = self._motion_background()
+        image = background.copy()
+        draw = ImageDraw.Draw(image)
+        poses = self.motion_poses(number, cancelled)
+        if trails:
+            for segments in self.motion_trails(number, cancelled):
+                for start, end in segments:
+                    draw.line((start, end), fill="#60c8d8", width=1)
+        for center, radius in self.simulation._obstacles(number):
+            ring = []
+            for step in range(65):
+                angle = step * math.tau / 64
+                camera_point = self.cam.to_cam(
+                    center[0] + radius * math.cos(angle),
+                    center[1] + radius * math.sin(angle))
+                if camera_point[2] <= self.cam.near:
+                    if len(ring) > 1:
+                        draw.line(ring, fill="#f6a482", width=1)
+                    ring = []
+                    continue
+                ring.append(self.cam.project(camera_point))
+            if len(ring) > 1:
+                draw.line(ring, fill="#f6a482", width=1)
+        for index, person in enumerate(self.people):
+            _draw_motion_person(draw, self.cam, poses[index], person.height,
+                                number % crowd.FRAME_COUNT, "#4bd7c5", detail)
+        for offset, walker in enumerate(self.custom, start=len(self.people)):
+            _draw_motion_person(draw, self.cam, poses[offset], walker.height,
+                                number % crowd.FRAME_COUNT, "#ffc56b", detail)
+        if self.dog is not None:
+            pose = (self.interaction.dog_pose(number) if self.interaction is not None
+                    else (self.dog.x, self.dog.y, 0, 0, 0))
+            _draw_motion_person(draw, self.cam, pose, self.dog.height,
+                                number // max(1, self.p.dog_hold), "#f6a482", "Simple bodies")
         return image
 
     def __iter__(self):
-        for number in range(self.p.anim_cycles * crowd.FRAME_COUNT):
+        for number in range(shot_frame_count(self.p)):
             yield self.frame(number)
 
 
-def sequence_outputs(sequence, directory):
+def sequence_outputs(sequence, directory, *, on_renderer=None):
     directory = Path(directory)
     prefix = f"{sequence.name}_shot".casefold()
     if any(path.name.casefold().startswith(prefix) and path.suffix.casefold() == ".png"
@@ -958,9 +1769,15 @@ def sequence_outputs(sequence, directory):
     for shot in sequence.shots:
         validate_project_params(shot.params)
         validate_animation_folders(shot.params)
+        if (shot.params.building_settings.enabled and shot.params.crowd_enabled
+                and shot.params.crowd_count > 0):
+            ShotRenderer(shot.params)
     def frames():
         for index, shot in enumerate(sequence.shots, 1):
-            for number, image in enumerate(ShotRenderer(shot.params), 1):
+            renderer = ShotRenderer(shot.params)
+            if on_renderer is not None:
+                on_renderer(index, renderer)
+            for number, image in enumerate(renderer, 1):
                 yield directory / f"{sequence.name}_shot{index}.{number:04d}.png", image, index, number
     return frames()
 
@@ -971,7 +1788,7 @@ def _thumbnail_image(p):
                         max(1, round(p.height * scale)), supersample=2, editor=True).frame(0)
 
 
-def _preview_images(p, width, height, frame):
+def _preview_images(p, width, height, frame, cancelled=None):
     global _PREVIEW_RENDERER
     renderer = _PREVIEW_RENDERER
     if (renderer is None or renderer.p != p
@@ -981,8 +1798,78 @@ def _preview_images(p, width, height, frame):
     return renderer.background, image
 
 
-def _pet_preview_images(p, width, height, frame):
-    background, image = _preview_images(p, width, height, frame)
+def _draw_motion_person(draw, cam, pose, height, phase, color, detail):
+    x, y, dx, dy, _distance = pose
+    camera_point = cam.to_cam(x, y)
+    if camera_point[2] <= cam.near:
+        return
+    px, py = cam.project(camera_point)
+    size = max(4.0, min(160.0, cam.focal * height / camera_point[2]))
+    if detail == "Arrows":
+        motion_camera = cam.to_cam(x + dx, y + dy)
+        if math.hypot(dx, dy) < 1e-8:
+            draw.ellipse((px - 3, py - 3, px + 3, py + 3), fill=color)
+            return
+        end_x, end_y = cam.project(motion_camera)
+        vx, vy = end_x - px, end_y - py
+        length = math.hypot(vx, vy)
+        if length < 1e-8:
+            return
+        vx, vy = vx / length, vy / length
+        tip = (px + vx * 16, py + vy * 16)
+        draw.line((px, py, *tip), fill=color, width=2)
+        draw.polygon((tip, (tip[0] - vx * 6 - vy * 3, tip[1] - vy * 6 + vx * 3),
+                      (tip[0] - vx * 6 + vy * 3, tip[1] - vy * 6 - vx * 3)), fill=color)
+        return
+    if detail != "Simple bodies":
+        raise ValueError(f"Unknown motion preview detail: {detail}")
+    head = max(2.0, size * 0.13)
+    top = py - size
+    draw.ellipse((px - head, top, px + head, top + head * 2), fill=color)
+    shoulder = top + size * .32
+    hip = py - size * .2
+    draw.line((px, shoulder, px, hip), fill=color, width=max(2, round(size * .07)))
+    stride = math.sin(phase * math.tau / crowd.FRAME_COUNT) * size * .12
+    draw.line((px, shoulder + size * .04, px - size * .16, shoulder + size * .3),
+              fill=color, width=max(1, round(size * .04)))
+    draw.line((px, shoulder + size * .04, px + size * .16, shoulder + size * .3),
+              fill=color, width=max(1, round(size * .04)))
+    draw.line((px, hip, px - size * .1 - stride, py),
+              fill=color, width=max(2, round(size * .05)))
+    draw.line((px, hip, px + size * .1 + stride, py),
+              fill=color, width=max(2, round(size * .05)))
+
+
+def _motion_preview_images(p, width, height, frame, detail, trails, cancelled=None):
+    global _PREVIEW_RENDERER
+    if cancelled is not None and cancelled.is_set():
+        return None
+    renderer = _PREVIEW_RENDERER
+    if (renderer is None or renderer.p != p
+            or renderer.width != width or renderer.height != height):
+        renderer = _PREVIEW_RENDERER = ShotRenderer(p, width, height, supersample=2, editor=True)
+    image = renderer.motion_frame(frame, detail, trails, cancelled)
+    return renderer.motion_background, image
+
+
+def _preview_call(function, args, cancelled, progress):
+    if cancelled.is_set():
+        return None
+    result = function(*args, cancelled=cancelled)
+    if cancelled.is_set():
+        return None
+    renderer = _PREVIEW_RENDERER
+    warning = renderer.simulation.visibility_warning if renderer is not None else None
+    if len(result) == 3:
+        background, image, scale = result
+    else:
+        background, image = result
+        scale = 1.0
+    return background, image, scale, warning
+
+
+def _pet_preview_images(p, width, height, frame, cancelled=None):
+    background, image = _preview_images(p, width, height, frame, cancelled=cancelled)
     cam = Camera(p, width, height)
     spec = next(spec for spec in p.custom_pedestrians if spec.pet_dog)
     person_height = spec.height or p.person_size
@@ -1002,10 +1889,78 @@ def _clear_render_caches(cancelled, progress):
     _PREVIEW_RENDERER = None
     _road_texture.cache_clear()
     _tiled_road_texture.cache_clear()
+    building_art.clear_art_cache()
     crowd.load_clip.cache_clear()
     crowd.load_side_walk.cache_clear()
     crowd.load_petting.cache_clear()
     dog_mod.load_interaction_assets.cache_clear()
+
+
+def _clear_export_asset_caches():
+    _clear_render_caches(None, None)
+    crowd._ASSETS = None
+    dog_mod._ASSETS = None
+    dog_mod._BLINK_GEOMETRY = None
+    dog_mod.load_blink_assets.cache_clear()
+
+
+def _render_code_signature():
+    modules = (sys.modules[__name__], sequence_export, building_art,
+               building_geometry, building_paths, building_render, crowd,
+               crowd_simulation, dog_mod)
+    return sequence_export.digest_values({
+        "files": [(Path(module.__file__).name,
+                   sequence_export.file_digest(Path(module.__file__)))
+                  for module in modules],
+        "python": list(sys.version_info[:3]),
+        "numpy": np.__version__,
+        "pillow": Image.__version__,
+    })
+
+
+_LOADED_RENDER_CODE_SIGNATURE = _render_code_signature()
+
+
+def _shot_input_signature(params, code_signature):
+    paths = [Path(path) for path in params.background_images] or [ROAD_TEXTURE]
+    folders = [Path(folder) for folder in animation_folders(params)]
+    folders.extend(Path(folder) for folder in side_walk_folders(params))
+    if ((params.crowd_enabled and params.crowd_count > 0)
+            or any(spec.route and spec.side_walk_folder is None
+                   for spec in params.custom_pedestrians)):
+        folders.extend(crowd.ANIM_DIR / folder for folder, _ in crowd.DIRECTIONS.values())
+    if params.dog_enabled:
+        folders.extend(crowd.ANIM_DIR / folder for folder, _ in dog_mod.SETS.values())
+        if params.dog_blink:
+            folders.append(crowd.ANIM_DIR / "dog_backwards_blink")
+    if interaction_for(params) is not None:
+        folders.extend((crowd.ANIM_DIR / "petting",
+                        crowd.ANIM_DIR / "dog_backwards_blink",
+                        crowd.ANIM_DIR / "dog_walk"))
+    if params.building_settings.enabled:
+        folders.append(building_art._DEFAULT_ASSET_ROOT)
+    assets = []
+    for path in paths:
+        assets.append((str(path.resolve()), sequence_export.file_digest(path)))
+    for folder in folders:
+        if not folder.is_dir():
+            raise ValueError(f"Render asset folder is missing: {folder}")
+        files = sorted((path for path in folder.rglob("*")
+                        if path.is_file() and path.suffix.casefold() == ".png"),
+                       key=lambda path: str(path).casefold())
+        assets.append((str(folder.resolve()), [
+            (str(path.relative_to(folder)), sequence_export.file_digest(path))
+            for path in files]))
+    settings = asdict(params)
+    settings["background_images"] = [str(Path(path).resolve())
+                                     for path in params.background_images]
+    for spec in settings["custom_pedestrians"]:
+        for block in spec["clips"]:
+            block["folder"] = str(Path(block["folder"]).resolve())
+        if spec["side_walk_folder"] is not None:
+            spec["side_walk_folder"] = str(Path(spec["side_walk_folder"]).resolve())
+    return sequence_export.digest_values({"params": settings, "assets": assets,
+                                          "renderer": code_signature})
 
 
 def animation_folders(p):
@@ -1037,26 +1992,33 @@ def _background_call(function, args, cancelled, progress):
     return function(*args)
 
 
-def _export_sequence(sequence, directory, cancelled, progress):
+def _validate_sequence_export(sequence):
+    validate_backgrounds([shot.params for shot in sequence.shots])
+    for shot in sequence.shots:
+        validate_project_params(shot.params)
+        validate_animation_folders(shot.params)
+
+
+def _export_sequence(sequence, directory, cancelled, progress, *, force=False,
+                     confirmed_legacy=()):
     if cancelled.is_set():
         return "Cancelled"
-    outputs = sequence_outputs(sequence, directory)
-    try:
-        written = 0
-        while not cancelled.is_set():
-            output = next(outputs, None)
-            if output is None:
-                return "Complete"
-            path, image, shot, frame = output
-            if cancelled.is_set():
-                break
-            with path.open("xb") as handle:
-                image.save(handle, format="PNG")
-            written += 1
-            progress((written, f"Rendering shot {shot}, frame {frame}"))
-        return "Cancelled"
-    finally:
-        outputs.close()
+    code = _render_code_signature()
+    if code != _LOADED_RENDER_CODE_SIGNATURE:
+        raise ValueError("Renderer code changed since the application started. Restart it before exporting.")
+    _clear_export_asset_caches()
+
+    def fingerprint(params):
+        if _render_code_signature() != code:
+            raise ValueError("Renderer code changed during export. Restart the application and retry.")
+        return _shot_input_signature(params, code)
+
+    return sequence_export.export(
+        sequence, directory, cancelled, progress,
+        fingerprint=fingerprint,
+        renderer=ShotRenderer, frame_count=shot_frame_count,
+        validate=_validate_sequence_export, force=force,
+        confirmed_legacy=confirmed_legacy)
 
 
 def _export_animation(p, base, cancelled, progress):
@@ -1067,7 +2029,7 @@ def _export_animation(p, base, cancelled, progress):
     gif_scale = min(1.0, 640 / p.width)
     gif_size = (max(1, int(p.width * gif_scale)), max(1, int(p.height * gif_scale)))
     gif_frames = []
-    for t in range(p.anim_cycles * crowd.FRAME_COUNT):
+    for t in range(shot_frame_count(p)):
         if cancelled.is_set():
             return "Cancelled"
         image = renderer.frame(t)
@@ -1084,10 +2046,87 @@ def _export_animation(p, base, cancelled, progress):
     gif_frames[0].save(
         base + ".gif", save_all=True, append_images=gif_frames[1:],
         duration=int(round(1000 / p.anim_fps)), **loop)
-    return "Complete"
+    warning = renderer.simulation.visibility_warning
+    return ("Complete", warning) if warning else "Complete"
 
 
 # -------------------------------------------------------------------- UI
+
+
+class LegacyFramesDialog(simpledialog.Dialog):
+    def __init__(self, parent, names):
+        self.names = names
+        super().__init__(parent, title="Replace existing frames")
+
+    def body(self, master):
+        ttk.Label(master, text="These files are not tracked for this sequence and cannot be reused.\n"
+                  "Replace them after rendering? Files tracked by another sequence are protected."
+                  ).grid(row=0, column=0, columnspan=2)
+        text = tk.Text(master, width=70, height=15, wrap="none")
+        scrollbar = ttk.Scrollbar(master, orient="vertical", command=text.yview)
+        horizontal = ttk.Scrollbar(master, orient="horizontal", command=text.xview)
+        text.configure(yscrollcommand=scrollbar.set, xscrollcommand=horizontal.set)
+        text.grid(row=1, column=0, sticky="nsew")
+        scrollbar.grid(row=1, column=1, sticky="ns")
+        horizontal.grid(row=2, column=0, sticky="ew")
+        text.insert("1.0", "\n".join(self.names))
+        text.configure(state="disabled")
+        master.rowconfigure(1, weight=1)
+        master.columnconfigure(0, weight=1)
+        return text
+
+    def apply(self):
+        self.result = True
+
+
+class BuildingDesignDialog(simpledialog.Dialog):
+    def __init__(self, parent, building):
+        self.building = building
+        self.inputs = {}
+        super().__init__(parent, "Edit building")
+
+    def body(self, master):
+        fields = (
+            ("upper_floors", "Upper floors", str(self.building.upper_floors)),
+            ("window_style", "Window style (0–2)", str(self.building.window_style)),
+            ("ground_feature", "Ground feature (0–2)", str(self.building.ground_feature)),
+            ("roofline", "Roofline (0–1)", str(self.building.roofline)),
+            ("wall_color", "Custom wall color (#RRGGBB)", self.building.wall_color or "#9B5748"),
+        )
+        for row, (key, label, initial) in enumerate(fields):
+            ttk.Label(master, text=label).grid(row=row, column=0, sticky="w")
+            value = tk.StringVar(value=initial)
+            self.inputs[key] = value
+            ttk.Entry(master, textvariable=value, width=14).grid(row=row, column=1)
+        ttk.Label(master, text="Windows per floor").grid(row=5, column=0, sticky="w")
+        self.inputs["window_layout"] = tk.StringVar(value=self.building.window_layout)
+        ttk.Combobox(master, textvariable=self.inputs["window_layout"], state="readonly",
+                     values=("two", "three"), width=12).grid(row=5, column=1)
+        ttk.Label(master, text="Wall color").grid(row=6, column=0, sticky="w")
+        mode = ("original" if self.building.wall_original else
+                "custom" if self.building.wall_color is not None else "world default")
+        self.inputs["color_mode"] = tk.StringVar(value=mode)
+        ttk.Combobox(master, textvariable=self.inputs["color_mode"], state="readonly",
+                     values=("original", "world default", "custom"), width=12).grid(row=6, column=1)
+        return master
+
+    def validate(self):
+        try:
+            values = {key: int(self.inputs[key].get()) for key in
+                      ("upper_floors", "window_style", "ground_feature", "roofline")}
+            if values["upper_floors"] > 20:
+                raise ValueError("Use at most 20 upper floors.")
+            mode = self.inputs["color_mode"].get()
+            values.update(
+                window_layout=self.inputs["window_layout"].get(),
+                wall_original=mode == "original",
+                wall_color=self.inputs["wall_color"].get().strip() if mode == "custom" else None,
+                manually_edited=True)
+            self.result = replace(self.building, **values)
+        except (ValueError, tk.TclError) as error:
+            messagebox.showerror("Invalid building design", str(error), parent=self)
+            return False
+        return True
 
 
 class ClipDialog(simpledialog.Dialog):
@@ -1147,6 +2186,9 @@ class App:
         root.title("Crosswalk Generator")
         try:
             self.p = load_defaults()
+            if self.p.building_settings.enabled and not self.p.buildings:
+                self.p.buildings = building_geometry.generate_buildings(
+                    building_layout_settings(self.p))
         except (OSError, ValueError, TypeError, OverflowError) as e:
             self.p = Params()
             messagebox.showerror(
@@ -1165,6 +2207,9 @@ class App:
         self._anim_t = 0
         self._anim_job = None
         self._scrub_frame = 0
+        self._motion_clock = 0.0
+        self._motion_origin = 0
+        self._viewer_playing = False
         self._block_drag = None
         self._timeline_scrubbing = False
         self._timeline_notice = ""
@@ -1172,6 +2217,8 @@ class App:
         self._route_draft = None
         self._positioning_pet = False
         self._pet_drag = None
+        self._building_id = None
+        self._building_action = None
         self.project = new_project(self.p)
         self.project_path = None
         self._saved_state = None
@@ -1202,8 +2249,39 @@ class App:
 
         ctrl = ttk.Frame(root, padding=10)
         ctrl.grid(row=0, column=0, rowspan=2, sticky="ns")
-        self.canvas = tk.Canvas(root, width=self.PREVIEW_MAX[0], height=430, bg="#222", highlightthickness=0)
-        self.canvas.grid(row=0, column=1, sticky="nsew", padx=(0, 10), pady=10)
+        viewer = ttk.Frame(root)
+        viewer.grid(row=0, column=1, sticky="nsew", padx=(0, 10), pady=10)
+        viewer.columnconfigure(0, weight=1)
+        viewer.rowconfigure(0, weight=1)
+        self.canvas = tk.Canvas(viewer, width=self.PREVIEW_MAX[0], height=430,
+                                bg="#222", highlightthickness=0)
+        self.canvas.grid(row=0, column=0, sticky="nsew")
+        self.motion_preview_var = tk.BooleanVar(value=False)
+        self.motion_detail_var = tk.StringVar(value="Arrows")
+        self.motion_trails_var = tk.BooleanVar(value=False)
+        self.viewer_frame_var = tk.DoubleVar(value=0)
+        self.viewer_frame_label = tk.StringVar(value="")
+        controls = ttk.Frame(viewer)
+        controls.grid(row=1, column=0, sticky="ew", pady=(5, 0))
+        ttk.Checkbutton(controls, text="Motion preview",
+                        variable=self.motion_preview_var,
+                        command=self._motion_options_changed).pack(side="left")
+        ttk.Radiobutton(controls, text="Arrows", value="Arrows",
+                        variable=self.motion_detail_var,
+                        command=self._motion_options_changed).pack(side="left", padx=(8, 0))
+        ttk.Radiobutton(controls, text="Simple bodies", value="Simple bodies",
+                        variable=self.motion_detail_var,
+                        command=self._motion_options_changed).pack(side="left", padx=(4, 0))
+        ttk.Checkbutton(controls, text="Trails", variable=self.motion_trails_var,
+                        command=self._motion_options_changed).pack(side="left", padx=(8, 0))
+        self.viewer_play_button = ttk.Button(controls, text="Play", command=self._viewer_play)
+        self.viewer_play_button.pack(side="left", padx=(8, 0))
+        self.viewer_frame_label_widget = ttk.Label(controls, textvariable=self.viewer_frame_label)
+        self.viewer_frame_label_widget.pack(side="right", padx=(8, 0))
+        self.viewer_scale = ttk.Scale(
+            controls, from_=0, to=max(0, shot_frame_count(self.p) - 1),
+            variable=self.viewer_frame_var, command=self._viewer_scrub)
+        self.viewer_scale.pack(side="right", fill="x", expand=True, padx=(8, 0))
         root.columnconfigure(1, weight=1)
         root.rowconfigure(0, weight=1)
         self.canvas.bind("<Configure>", lambda e: self.schedule())
@@ -1216,11 +2294,17 @@ class App:
         nb = self.notebook = ttk.Notebook(ctrl)
         nb.grid(row=1, column=0, sticky="nsew")
         walk_tab = ttk.Frame(nb, padding=8)
+        world_tab = self.world_tab = ttk.Frame(nb, padding=8)
+        building_tab = self.building_tab = ttk.Frame(nb, padding=8)
         crowd_tab = ttk.Frame(nb, padding=8)
+        shadow_tab = ttk.Frame(nb, padding=8)
         dog_tab = ttk.Frame(nb, padding=8)
         self.pedestrian_tab = ttk.Frame(nb, padding=8)
         nb.add(walk_tab, text="Crosswalk")
+        nb.add(world_tab, text="World")
+        nb.add(building_tab, text="Buildings")
         nb.add(crowd_tab, text="Crowd")
+        nb.add(shadow_tab, text="Shadows")
         nb.add(dog_tab, text="Dog")
         nb.add(self.pedestrian_tab, text="Custom Pedestrians")
         r = 0
@@ -1232,7 +2316,7 @@ class App:
             v = tk.IntVar(value=getattr(self.p, key))
             self.vars[key] = v
             ttk.Label(size, text=label).grid(row=0, column=i * 2, padx=(0 if i == 0 else 8, 2))
-            ttk.Spinbox(size, from_=16, to=8192, increment=16, width=7, textvariable=v, command=self.schedule).grid(row=0, column=i * 2 + 1)
+            ttk.Spinbox(size, from_=16, to=8192, increment=1, width=7, textvariable=v, command=self.schedule).grid(row=0, column=i * 2 + 1)
             v.trace_add("write", lambda *a: self.schedule())
 
         ttk.Label(walk_tab, text="Mode", font=("", 9, "bold")).grid(row=r, column=0, columnspan=3, sticky="w"); r += 1
@@ -1253,18 +2337,9 @@ class App:
             ("stripe_gap", "Stripe gap", 0.05, 3, float),
             ("depth", "Crosswalk depth", 0.5, 15, float),
             ("stripe_wobble", "Stripe / texture wobble (0 = still)", 0, 1, float),
-            ("background_zoom", "Background zoom (tiles below 1.00)", MIN_BACKGROUND_ZOOM, MAX_BACKGROUND_ZOOM, float),
         ]
         for key, label, lo, hi, typ in sliders:
             r = self._slider(walk_tab, r, key, label, lo, hi, typ)
-
-        background_animated = tk.BooleanVar(value=self.p.background_animated)
-        self.vars["background_animated"] = background_animated
-        ttk.Checkbutton(
-            walk_tab, text="Animate background",
-            variable=background_animated, command=self.schedule,
-        ).grid(row=r, column=0, columnspan=3, sticky="w")
-        r += 1
 
         stripes_animated = tk.BooleanVar(value=self.p.stripes_animated)
         self.vars["stripes_animated"] = stripes_animated
@@ -1274,24 +2349,8 @@ class App:
         ).grid(row=r, column=0, columnspan=3, sticky="w")
         r += 1
 
-        background_perspective = tk.BooleanVar(value=self.p.background_perspective)
-        self.vars["background_perspective"] = background_perspective
-        ttk.Checkbutton(
-            walk_tab, text="Perspective background (match camera)",
-            variable=background_perspective, command=self.schedule,
-        ).grid(row=r, column=0, columnspan=3, sticky="w")
-        r += 1
-
-        background_controls = ttk.Frame(walk_tab)
-        background_controls.grid(row=r, column=0, columnspan=3, sticky="w", pady=(8, 0)); r += 1
-        ttk.Button(background_controls, text="Choose backgrounds…", command=self.choose_backgrounds).pack(side="left")
-        ttk.Button(background_controls, text="Use default", command=self.reset_background).pack(side="left", padx=(4, 0))
-        self.background_label = ttk.Label(walk_tab, wraplength=250)
-        self.background_label.grid(row=r, column=0, columnspan=3, sticky="w"); r += 1
-        self._update_background_label()
-
         ttk.Label(walk_tab, text="Colors", font=("", 9, "bold")).grid(row=r, column=0, columnspan=3, sticky="w", pady=(8, 0)); r += 1
-        for key, label in (("road_color", "Road base"), ("stripe_color", "Stripes")):
+        for key, label in (("stripe_color", "Stripes"),):
             btn = tk.Button(walk_tab, text=label, width=10, bg=getattr(self.p, key), command=lambda k=key: self.pick_color(k))
             btn.grid(row=r, column=0, columnspan=3, sticky="w", pady=2); r += 1
             setattr(self, f"{key}_btn", btn)
@@ -1299,7 +2358,10 @@ class App:
 
         self.vars["animate_preview"] = tk.BooleanVar(value=False)
         self._animate_checkbox(walk_tab, r)
+        self._build_world_tab(world_tab)
+        self._build_buildings_tab(building_tab)
         self._build_crowd_tab(crowd_tab)
+        self._build_shadow_tab(shadow_tab)
         self._build_dog_tab(dog_tab)
         self._build_pedestrian_tab(self.pedestrian_tab)
         nb.bind("<<NotebookTabChanged>>", self._pedestrian_tab_changed)
@@ -1311,10 +2373,15 @@ class App:
         ttk.Button(scene_actions, text="Generate random scene",
                    command=self.generate_random_scene).pack(
                        side="left", fill="x", expand=True, padx=(4, 0))
-        ttk.Button(ctrl, text="Save PNG…", command=self.save).grid(row=2, column=0, sticky="ew", pady=(14, 0))
-        ttk.Button(ctrl, text="Save Animation…", command=self.save_animation).grid(row=3, column=0, sticky="ew", pady=(4, 0))
+        ttk.Button(ctrl, text="Apply current tab to all shots",
+                   command=self.apply_tab_to_sequence).grid(row=2, column=0, sticky="ew", pady=(8, 0))
+        ttk.Button(ctrl, text="Save PNG…", command=self.save).grid(row=3, column=0, sticky="ew", pady=(14, 0))
+        ttk.Button(ctrl, text="Save Animation…", command=self.save_animation).grid(row=4, column=0, sticky="ew", pady=(4, 0))
         self.status = ttk.Label(ctrl, text="", foreground="#666", wraplength=260)
-        self.status.grid(row=4, column=0, sticky="w", pady=(6, 0))
+        self.status.grid(row=5, column=0, sticky="w", pady=(6, 0))
+        self.visibility_status = ttk.Label(ctrl, text="", foreground="#9a5b00",
+                                           wraplength=260)
+        self.visibility_status.grid(row=6, column=0, sticky="w", pady=(4, 0))
 
         self._build_sequence_panel()
         self._build_project_menu()
@@ -1411,7 +2478,9 @@ class App:
     def _show_progress(self, progress):
         written, message = progress
         self._render_written = written
-        self.status.config(text=f"{message}\n{written}/{self._render_total} frames saved")
+        if message.startswith("Committing output"):
+            self._render_summary = message.removeprefix("Committing output ")
+        self.status.config(text=f"{message}\n{written}/{self._render_total} frames ready")
 
     def _work_finished(self, kind, context, result, cancelled):
         if kind == "load":
@@ -1423,7 +2492,12 @@ class App:
                     self.vars["animate_preview"].set(True)
                     self._toggle_anim_preview()
         elif kind in ("sequence", "animation"):
-            self._finish_operation(result)
+            if isinstance(result, tuple):
+                outcome, warning = result
+            else:
+                outcome, warning = result, ""
+            self.visibility_status.config(text=warning or "")
+            self._finish_operation(outcome)
         elif kind == "thumbnail":
             revision, shot_id, params = context
             shot = next((s for seq in self.project.sequences for s in seq.shots
@@ -1440,7 +2514,9 @@ class App:
             revision, params, width, height, frame, cw, ch = context
             if not cancelled and revision == self._preview_revision and not self._rendering:
                 bg, image = result[:2]
-                self._preview_scale = result[2] if len(result) == 3 else 1.0
+                self._preview_scale = result[2] if len(result) >= 3 else 1.0
+                warning = result[3] if len(result) >= 4 else ""
+                self.visibility_status.config(text=warning or "")
                 self._preview_bg = bg
                 self._preview_background_key = _background_key(params, frame)
                 self._preview_cam = Camera(params, width, height)
@@ -1449,6 +2525,9 @@ class App:
                 item = self.canvas.create_image(cw // 2, ch // 2, image=self._photo)
                 self._preview_bounds = self.canvas.bbox(item)
                 self._preview_frame = frame
+                self.viewer_frame_var.set(frame)
+                self.viewer_frame_label.set(f"Frame {frame + 1}/{shot_frame_count(params)}")
+                self.viewer_scale.configure(to=max(0, shot_frame_count(params) - 1))
                 missing = any(not Path(folder).is_dir() for folder in
                               (*animation_folders(params), *side_walk_folders(params)))
                 warning = "\nMissing animation folder: relink it in Custom Pedestrians." if missing else ""
@@ -1461,7 +2540,10 @@ class App:
             self._finish_operation("Failed")
             title = "Could not open project" if kind == "load" else "Export failed"
             details = str(error)
-            if kind != "load":
+            if kind == "sequence":
+                details += (f"\n\nPrevious completed output was preserved where possible. "
+                            f"Staged work is in {self._render_directory}.")
+            elif kind == "animation":
                 details += (f"\n\n{self._render_written} complete frames retained in "
                             f"{self._render_directory}. A failed frame may be incomplete.")
             messagebox.showerror(title, details, parent=self.root)
@@ -1492,6 +2574,7 @@ class App:
             self._worker_cancel.set()
         self._operation_cancel = threading.Event()
         self._operation_kind = kind
+        self.visibility_status.config(text="")
         self._rendering = True
         self._pending_operation = (kind, function, context)
         self._set_render_controls(True)
@@ -1507,6 +2590,8 @@ class App:
         else:
             text = (f"{outcome}: {self._render_written}/{self._render_total} PNG frames\n"
                     f"Output: {self._render_directory}")
+            if kind == "sequence" and outcome == "Complete" and self._render_summary:
+                text += f"\n{self._render_summary}"
             if kind == "animation" and outcome == "Complete":
                 text += f"\nGIF: {self._animation_base}.gif"
             self.status.config(text=text)
@@ -1556,6 +2641,9 @@ class App:
                 ("Delete", self.delete_sequence), ("Add to sequence", self.add_shot),
                 ("Render sequence...", self.render_sequence)):
             ttk.Button(toolbar, text=label, command=command).pack(side="left", padx=(4, 0))
+        self.force_sequence_render = tk.BooleanVar(value=False)
+        ttk.Checkbutton(toolbar, text="Force all", variable=self.force_sequence_render).pack(
+            side="left", padx=(4, 0))
         self.cancel_render_button = ttk.Button(toolbar, text="Cancel task",
                                                command=self.cancel_sequence_render,
                                                state="disabled")
@@ -1588,7 +2676,7 @@ class App:
             if key != "animate_preview":
                 value = variable.get()
                 minimum = {"width": 16, "height": 16, "anim_fps": 1,
-                           "anim_cycles": 1, "crowd_seed": 0}.get(key)
+                           "crowd_seed": 0}.get(key)
                 if minimum is not None and value < minimum:
                     raise ValueError(f"{key} must be at least {minimum}.")
         p = replace(self.read_params())
@@ -1673,7 +2761,7 @@ class App:
                     (self._project_revision, shot.id, params))
             p = shot.params
             details = ttk.Label(card, text=f"Shot {index + 1}  |  {p.width} x {p.height}\n"
-                                f"{p.anim_cycles * crowd.FRAME_COUNT} frames  |  {p.anim_fps} FPS",
+                                f"{shot_frame_count(p)} frames  |  {p.anim_fps} FPS",
                                 anchor="center")
             details.pack(fill="x")
             controls = ttk.Frame(card)
@@ -1779,10 +2867,16 @@ class App:
             self._route_draft = None
             self._positioning_pet = False
             self._pet_drag = None
+            self._building_id = None
+            self._building_action = None
             for key, variable in self.vars.items():
                 if key != "animate_preview":
                     variable.set(getattr(self.p, key))
-            for key in ("road_color", "stripe_color"):
+            self.building_enabled.set(self.p.building_settings.enabled)
+            for key, variable in self.building_settings_vars.items():
+                variable.set(getattr(self.p.building_settings, key))
+            self._refresh_building_choice()
+            for key in ("road_color", "stripe_color", "sidewalk_color", "grass_color", "sky_color"):
                 self._fix_btn_fg(getattr(self, f"{key}_btn"), getattr(self.p, key))
             self._update_background_label()
             self._refresh_pedestrians()
@@ -1833,6 +2927,50 @@ class App:
         self._refresh_cards()
         self._editor_changed()
         return True
+
+    def apply_tab_to_sequence(self):
+        if self._rendering:
+            return
+        tab = self.notebook.tab(self.notebook.select(), "text")
+        keys = TAB_SETTINGS.get(tab)
+        if keys is None:
+            messagebox.showinfo(
+                "No settings to apply",
+                "Custom pedestrians and their routes remain separate for each shot.",
+                parent=self.root)
+            return
+        if not self.sequence.shots:
+            messagebox.showinfo("No shots", "Add shots to the current sequence first.",
+                                parent=self.root)
+            return
+        try:
+            params = self._current_params()
+            if tab == "Buildings" and self._building_settings_from_controls() != params.building_settings:
+                raise ValueError("Use Apply settings on the Buildings tab first.")
+            values = {key: getattr(params, key) for key in keys}
+            updated = []
+            for index, shot in enumerate(self.sequence.shots, 1):
+                candidate = replace(shot.params, **values)
+                try:
+                    validate_project_params(candidate)
+                except (OSError, ValueError, TypeError) as error:
+                    raise ValueError(f"Shot {index}: {error}") from error
+                updated.append(candidate)
+        except (OSError, ValueError, TypeError, tk.TclError) as error:
+            messagebox.showerror("Could not apply tab", str(error), parent=self.root)
+            return
+        if not messagebox.askyesno(
+                "Apply tab to sequence",
+                f"Replace {tab} settings in all {len(updated)} shots of "
+                f"'{self.sequence.name}'?\n\nPlaced buildings and custom pedestrians "
+                "will be kept. Save the project to keep this change.",
+                parent=self.root):
+            return
+        for shot, candidate in zip(self.sequence.shots, updated):
+            shot.params = candidate
+            self._thumbnails.pop(shot.id, None)
+        self._refresh_cards()
+        self._editor_changed()
 
     def done_editing(self):
         if not self._rendering and self._allow_leave_shot():
@@ -2025,20 +3163,33 @@ class App:
     def render_sequence(self):
         if self._rendering:
             return
-        if not self.sequence.shots:
-            messagebox.showinfo("Empty sequence", "Add at least one shot first.", parent=self.root)
-            return
         if not self._allow_leave_shot():
             return
         directory = filedialog.askdirectory(parent=self.root, title="Choose sequence output folder")
         if not directory:
             return
-        snapshot = Sequence(self.sequence.name, [Shot(replace(s.params)) for s in self.sequence.shots])
+        snapshot = Sequence(self.sequence.name,
+                            [Shot(replace(s.params), s.id) for s in self.sequence.shots],
+                            self.sequence.id)
+        try:
+            if not snapshot.shots and not sequence_export.has_tracking(directory, snapshot.id):
+                messagebox.showinfo("Empty sequence", "Add at least one shot first.",
+                                    parent=self.root)
+                return
+            legacy = sequence_export.legacy_files(snapshot, directory)
+        except (OSError, ValueError) as error:
+            messagebox.showerror("Export failed", str(error), parent=self.root)
+            return
+        if legacy and not LegacyFramesDialog(self.root, legacy).result:
+            return
         self._render_directory = Path(directory)
         self._render_written = 0
-        self._render_total = sum(s.params.anim_cycles * crowd.FRAME_COUNT for s in snapshot.shots)
+        self._render_summary = ""
+        self._render_total = sum(shot_frame_count(s.params) for s in snapshot.shots)
         self._begin_operation(
-            "sequence", partial(_export_sequence, snapshot, Path(directory)))
+            "sequence", partial(_export_sequence, snapshot, Path(directory),
+                                force=self.force_sequence_render.get(),
+                                confirmed_legacy=tuple(legacy)))
 
     def cancel_sequence_render(self):
         if self._rendering:
@@ -2150,7 +3301,8 @@ class App:
         self.clip_list.grid(row=10, column=0, sticky="ew")
         self.clip_buttons = buttons(11, (("Add clip…", self._add_clip), ("Edit / relink…", self._edit_clip),
                                          ("Remove clip", self._remove_clip)))
-        self.vars["anim_cycles"].trace_add("write", self._refresh_timeline_settings)
+        self.vars["anim_duration"].trace_add("write", self._refresh_timeline_settings)
+        self.vars["anim_fps"].trace_add("write", self._refresh_timeline_settings)
         self.vars["anim_fps"].trace_add("write", self._refresh_timeline_settings)
         self.timeline_help = ttk.Label(tab, wraplength=295)
         self.timeline_help.grid(row=12, column=0, sticky="w")
@@ -2210,7 +3362,8 @@ class App:
     def _fit_interaction(self):
         interaction = self._selected_interaction()
         if interaction is not None:
-            self.vars["anim_cycles"].set(max(self.p.anim_cycles, math.ceil((interaction.end + 1) / 12)))
+            self.vars["anim_duration"].set(
+                str(max(self.p.anim_duration, (interaction.end + 1) / self.p.anim_fps)))
             self.schedule()
 
     def _position_pet(self):
@@ -2422,13 +3575,15 @@ class App:
             except ValueError as error:
                 messagebox.showerror("Invalid pedestrian settings", str(error), parent=self.root)
                 self._refresh_pedestrians()
-                return
+                return False
             self.p.custom_pedestrians = pedestrians
             if not self._pedestrian().pet_dog:
                 self._positioning_pet = False
                 self._pet_drag = None
             self._refresh_pedestrians(clip_selection)
             self.schedule()
+            return True
+        return False
 
     def _pick_part(self, index):
         spec = self._pedestrian()
@@ -2485,6 +3640,9 @@ class App:
                 self.schedule()
 
     def _place_route_point(self, event):
+        if self.notebook.select() == str(self.building_tab) and self._building_action:
+            self._place_building_point(event)
+            return
         if self._positioning_pet and not self._rendering and self._pedestrian_tab_active():
             self._pet_drag = event.x, event.y
             return
@@ -2526,14 +3684,16 @@ class App:
                                      "Place at least a start and a stop.")
             return
         route = tuple(self._route_draft)
-        self._route_draft = None
         if spec is not None:
             duration = spec.walk_duration
             if len(route) == 1:
                 duration = None
             elif len(spec.route) < 2:
                 duration = replace(spec, route=route).walk_end(self.p.anim_fps) - spec.departure + 1
-            self._change_pedestrian(route=route, walk_duration=duration)
+            if self._change_pedestrian(route=route, walk_duration=duration):
+                self._route_draft = None
+                self._refresh_route_hint()
+                self._draw_route_overlay()
 
     def _draw_route_overlay(self):
         self.canvas.delete("route")
@@ -2567,7 +3727,7 @@ class App:
                 self.canvas.create_text(px, py - 7, text=label, anchor="s", fill="#ffdb6c", tags="route")
 
     def _timeline_frames(self):
-        return self.p.anim_cycles * crowd.FRAME_COUNT
+        return shot_frame_count(self.p)
 
     def _refresh_timeline_settings(self, *_args, clip_selection=None):
         if not self._loading:
@@ -2597,6 +3757,23 @@ class App:
         else:
             self.pet_hint.configure(text="One pedestrian per shot. Draw a route and enable Show dog.")
         self._draw_timeline()
+
+    def _validate_shot_duration(self, _event=None):
+        try:
+            duration = float(self.vars["anim_duration"].get())
+            if not math.isfinite(duration) or not 0.01 <= duration <= 3600:
+                raise ValueError
+        except (ValueError, tk.TclError):
+            messagebox.showerror(
+                "Invalid shot duration", "Enter a shot length from 0.01 to 3600 seconds.",
+                parent=self.root)
+            self.vars["anim_duration"].set(str(self.p.anim_duration))
+            return False
+        self.p.anim_duration = duration
+        self.vars["anim_duration"].set(f"{duration:g}")
+        self._refresh_timeline_settings()
+        self.schedule()
+        return True
 
     def _timeline_span(self):
         return max(1, self.timeline.winfo_width() - self.TIMELINE_LEFT - 8)
@@ -2808,40 +3985,274 @@ class App:
             i = selected[0]
             self._change_pedestrian(clips=spec.clips[:i] + spec.clips[i + 1:])
 
+    def _build_world_tab(self, tab):
+        r = 0
+        for key, label in (("sidewalks_enabled", "Show sidewalks"),
+                           ("grass_enabled", "Show grass"),
+                           ("sky_enabled", "Show sky")):
+            variable = tk.BooleanVar(value=getattr(self.p, key))
+            self.vars[key] = variable
+            ttk.Checkbutton(tab, text=label, variable=variable, command=self.schedule).grid(
+                row=r, column=0, columnspan=3, sticky="w")
+            r += 1
+        for key, label, lo, hi in (
+                ("road_width", "Road width (world units)", 1, 30),
+                ("sidewalk_width", "Sidewalk width (world units)", 0.2, 4),
+                ("slab_length", "Slab length (world units)", 0.25, 4),
+                ("curb_shadow", "Curb shadow strength (0 = off)", 0, 1),
+                ("sky_horizon", "Sky horizon (% from top)", 0, 100),
+                ("background_zoom", "Background zoom (tiles below 1.00)",
+                 MIN_BACKGROUND_ZOOM, MAX_BACKGROUND_ZOOM)):
+            r = self._slider(tab, r, key, label, lo, hi, float)
+        for key, label in (("background_animated", "Animate background"),
+                           ("background_perspective", "Perspective background (match camera)")):
+            variable = tk.BooleanVar(value=getattr(self.p, key))
+            self.vars[key] = variable
+            ttk.Checkbutton(tab, text=label, variable=variable, command=self.schedule).grid(
+                row=r, column=0, columnspan=3, sticky="w")
+            r += 1
+        controls = ttk.Frame(tab)
+        controls.grid(row=r, column=0, columnspan=3, sticky="w", pady=(8, 0)); r += 1
+        ttk.Button(controls, text="Choose backgrounds…", command=self.choose_backgrounds).pack(side="left")
+        ttk.Button(controls, text="Use default", command=self.reset_background).pack(side="left", padx=(4, 0))
+        self.background_label = ttk.Label(tab, wraplength=250)
+        self.background_label.grid(row=r, column=0, columnspan=3, sticky="w"); r += 1
+        self._update_background_label()
+        for key, label in (("road_color", "Road base"), ("sidewalk_color", "Sidewalk"),
+                           ("grass_color", "Grass"), ("sky_color", "Sky")):
+            btn = tk.Button(tab, text=label, width=10, bg=getattr(self.p, key),
+                            command=lambda k=key: self.pick_color(k))
+            btn.grid(row=r, column=0, columnspan=3, sticky="w", pady=2); r += 1
+            setattr(self, f"{key}_btn", btn)
+            self._fix_btn_fg(btn, getattr(self.p, key))
+
+    def _build_buildings_tab(self, tab):
+        settings = self.p.building_settings
+        self.building_settings_vars = {}
+        self.building_enabled = tk.BooleanVar(value=settings.enabled)
+        ttk.Checkbutton(tab, text="Show buildings", variable=self.building_enabled,
+                        command=self._toggle_buildings).grid(
+                            row=0, column=0, columnspan=2, sticky="w")
+        fields = (
+            ("seed", "Seed"), ("count", "Buildings per row"),
+            ("spacing", "Spacing (world units)"),
+            ("min_upper_floors", "Minimum upper floors"),
+            ("max_upper_floors", "Maximum upper floors"),
+            ("front_width", "Front width"), ("depth", "Building depth"),
+            ("road_clearance", "Gap behind sidewalk"),
+            ("ground_floor_height", "Ground floor height"),
+            ("upper_floor_height", "Upper floor height"),
+            ("roofline_height", "Roofline height"),
+            ("boil_hold", "Frames per wall drawing"),
+            ("wall_color", "Wall tint (#RRGGBB)"),
+        )
+        for row, (key, label) in enumerate(fields, start=1):
+            ttk.Label(tab, text=label).grid(row=row, column=0, sticky="w")
+            value = tk.StringVar(value=str(getattr(settings, key)))
+            self.building_settings_vars[key] = value
+            ttk.Entry(tab, textvariable=value, width=12).grid(
+                row=row, column=1, sticky="ew")
+        row = len(fields) + 1
+        for key, label in (("wall_boil", "Animate wall drawings"),
+                           ("wall_tint_enabled", "Tint walls (off = original artwork colors)")):
+            value = tk.BooleanVar(value=getattr(settings, key))
+            self.building_settings_vars[key] = value
+            ttk.Checkbutton(tab, text=label, variable=value).grid(
+                row=row, column=0, columnspan=2, sticky="w")
+            row += 1
+        ttk.Button(tab, text="Apply settings",
+                   command=self._apply_building_settings).grid(
+                       row=row, column=0, columnspan=2, sticky="ew", pady=(4, 0))
+        row += 1
+        actions = ttk.Frame(tab)
+        actions.grid(row=row, column=0, columnspan=2, sticky="w", pady=(6, 0))
+        ttk.Button(actions, text="Regenerate", command=self._regenerate_buildings).pack(
+            side="left")
+        self.building_choice = ttk.Combobox(tab, state="readonly", width=28)
+        self.building_choice.grid(row=row + 1, column=0, columnspan=2, sticky="ew")
+        self.building_choice.bind("<<ComboboxSelected>>", self._select_building_choice)
+        actions = ttk.Frame(tab)
+        actions.grid(row=row + 2, column=0, columnspan=2, sticky="w")
+        for label, command in (("Select", self._start_building_selection),
+                               ("Edit", self._edit_building),
+                               ("Remove", self._remove_building)):
+            ttk.Button(actions, text=label, width=6, command=command).pack(side="left")
+        self.building_hint = ttk.Label(
+            tab, text="Select a building using the preview. Cutaway buildings do not block "
+                      "paths; overhead or parallel views may hide facades.",
+            wraplength=250)
+        self.building_hint.grid(row=row + 3, column=0, columnspan=2, sticky="w")
+        self._refresh_building_choice()
+        self._animate_checkbox(tab, row + 4)
+
+    def _building_settings_from_controls(self):
+        integers = ("seed", "count", "min_upper_floors", "max_upper_floors", "boil_hold")
+        decimals = ("spacing", "front_width", "depth", "road_clearance",
+                    "ground_floor_height", "upper_floor_height", "roofline_height")
+        values = {key: int(self.building_settings_vars[key].get()) for key in integers}
+        values.update({key: float(self.building_settings_vars[key].get())
+                       for key in decimals})
+        values.update({key: bool(self.building_settings_vars[key].get())
+                       for key in ("wall_boil", "wall_tint_enabled")})
+        values["wall_color"] = self.building_settings_vars["wall_color"].get().strip()
+        if values["count"] > 50 or values["max_upper_floors"] > 20:
+            raise ValueError("Use at most 50 buildings per row and 20 upper floors.")
+        return replace(self.read_params().building_settings, **values)
+
+    def _apply_building_settings(self):
+        try:
+            settings = self._building_settings_from_controls()
+            old_settings = building_layout_settings(self.p)
+            new_settings = building_layout_settings(
+                replace(self.p, building_settings=settings))
+            buildings = self.p.buildings
+            if (old_settings.depth != new_settings.depth
+                    or old_settings.front_width != new_settings.front_width
+                    or old_settings.road_clearance != new_settings.road_clearance):
+                buildings = building_geometry.align_to_sidewalk(
+                    buildings, old_settings, new_settings)
+            if self._commit_buildings(buildings, settings=settings):
+                self.building_hint.config(text="Building settings applied.")
+        except (ValueError, tk.TclError) as error:
+            messagebox.showerror("Invalid building settings", str(error), parent=self.root)
+
+    def _toggle_buildings(self):
+        if not self.building_enabled.get():
+            self.p.building_settings = replace(self.p.building_settings, enabled=False)
+            self._editor_changed()
+            self.schedule()
+            return
+        try:
+            params = self.read_params()
+            settings = building_layout_settings(params)
+            buildings = (building_geometry.align_to_sidewalk(params.buildings, settings, settings)
+                         if params.buildings else building_geometry.generate_buildings(settings))
+        except (ValueError, TypeError, tk.TclError) as error:
+            messagebox.showerror("Could not generate buildings", str(error), parent=self.root)
+            self.building_enabled.set(False)
+            self.p.building_settings = replace(self.p.building_settings, enabled=False)
+            self.schedule()
+            return
+        if not self._commit_buildings(buildings):
+            self.building_enabled.set(False)
+            self.p.building_settings = replace(self.p.building_settings, enabled=False)
+            self.schedule()
+
+    def _refresh_building_choice(self):
+        buildings = self.p.buildings
+        self._building_ids = [building.building_id for building in buildings]
+        self.building_choice["values"] = [
+            f"{index + 1}: {building.facing}, {building.upper_floors} upper floors"
+            for index, building in enumerate(buildings)]
+        if self._building_id in self._building_ids:
+            self.building_choice.current(self._building_ids.index(self._building_id))
+        else:
+            self._building_id = None
+            self.building_choice.set("")
+
+    def _select_building_choice(self, _event=None):
+        index = self.building_choice.current()
+        self._building_id = self._building_ids[index] if index >= 0 else None
+        self._building_action = None
+
+    def _selected_building(self):
+        return next((building for building in self.p.buildings
+                     if building.building_id == self._building_id), None)
+
+    def _commit_buildings(self, buildings, *, settings=None):
+        try:
+            params = replace(self.read_params(), buildings=tuple(buildings),
+                             building_settings=settings or self.p.building_settings)
+            validate_project_params(params)
+        except (ValueError, OSError, TypeError, tk.TclError) as error:
+            messagebox.showerror("Invalid building placement", str(error), parent=self.root)
+            return False
+        self.p.buildings = params.buildings
+        self.p.building_settings = params.building_settings
+        self.building_enabled.set(self.p.building_settings.enabled)
+        self._refresh_building_choice()
+        self._editor_changed()
+        self.schedule()
+        return True
+
+    def _regenerate_buildings(self):
+        if (any(building.manually_edited for building in self.p.buildings)
+                and not messagebox.askyesno(
+                    "Replace edited buildings",
+                    "Regeneration will replace manually edited buildings. Continue?",
+                    parent=self.root)):
+            return
+        try:
+            params = self.read_params()
+            generated = building_geometry.generate_buildings(building_layout_settings(params))
+        except (ValueError, TypeError, tk.TclError) as error:
+            messagebox.showerror("Could not generate buildings", str(error), parent=self.root)
+            return
+        self._building_id = None
+        if self._commit_buildings(generated):
+            self.building_hint.config(text=f"Generated {len(generated)} buildings.")
+
+    def _start_building_selection(self):
+        self._building_action = "select"
+        self.building_hint.config(text="Click a building's ground footprint in the preview.")
+
+    def _place_building_point(self, event):
+        if self._rendering or self._preview_scale != 1.0:
+            return
+        cam, bounds = self._preview_cam, self._preview_bounds
+        if cam is None or bounds is None:
+            self.building_hint.config(text="Wait for the shot preview.")
+            return
+        x0, y0, x1, y1 = bounds
+        point = (cam.ground_point(event.x - x0, event.y - y0)
+                 if x0 <= event.x < x1 and y0 <= event.y < y1 else None)
+        if point is None:
+            self.building_hint.config(text="Click the visible ground inside the shot.")
+            return
+        point = crowd.road_point(self.read_params(), *point)
+        self._building_action = None
+        settings = building_layout_settings(self.read_params())
+        for building in reversed(visible_buildings(self.p)):
+            left, bottom, right, top = building_geometry.building_footprint(building, settings)
+            if left <= point[0] <= right and bottom <= point[1] <= top:
+                self._building_id = building.building_id
+                self._refresh_building_choice()
+                self.building_hint.config(text="Building selected.")
+                return
+        self.building_hint.config(text="No visible building at that ground position.")
+
+    def _edit_building(self):
+        selected = self._selected_building()
+        if selected is None:
+            self.building_hint.config(text="Select a building first.")
+            return
+        dialog = BuildingDesignDialog(self.root, selected)
+        if dialog.result is not None:
+            self._commit_buildings(
+                dialog.result if item.building_id == selected.building_id else item
+                for item in self.p.buildings)
+
+    def _remove_building(self):
+        selected = self._selected_building()
+        if selected is not None:
+            self._commit_buildings(item for item in self.p.buildings
+                                   if item.building_id != selected.building_id)
+
     def _build_crowd_tab(self, tab):
         r = 0
         ev = tk.BooleanVar(value=self.p.crowd_enabled)
         self.vars["crowd_enabled"] = ev
         ttk.Checkbutton(tab, text="Show crowd", variable=ev, command=self.schedule).grid(row=r, column=0, columnspan=3, sticky="w", pady=(0, 6)); r += 1
-        shadow = tk.BooleanVar(value=self.p.shadows_enabled)
-        self.vars["shadows_enabled"] = shadow
-        ttk.Checkbutton(tab, text="Show character shadows", variable=shadow,
-                        command=self.schedule).grid(row=r, column=0, columnspan=3, sticky="w")
-        r += 1
-        style = tk.StringVar(value=self.p.shadow_style)
-        self.vars["shadow_style"] = style
-        styles = ttk.Frame(tab)
-        styles.grid(row=r, column=0, columnspan=3, sticky="w", pady=(0, 6)); r += 1
-        for value, label in (("contact", "Contact"), ("cast", "Cast")):
-            ttk.Radiobutton(styles, text=label, value=value, variable=style,
-                            command=self.schedule).pack(side="left", padx=(0, 8))
-
         sliders = [
-            ("crowd_count", "People", 0, 100, int),
+            ("crowd_count", "Maximum people", 0, 100, int),
             ("person_size", "Person size (world units)", MIN_PERSON_SIZE, MAX_PERSON_SIZE, float),
             ("size_var", "Size variation (±)", 0, 0.4, float),
             ("crowd_speed", "Walk speed", 0.25, 3, float),
+            ("crowd_personal_space", "Personal space", 0, 2, float),
+            ("crowd_steering_strength", "Steering strength", 0, 2, float),
         ]
         for key, label, lo, hi, typ in sliders:
             r = self._slider(tab, r, key, label, lo, hi, typ)
-
-        looping = tk.BooleanVar(value=self.p.loop_pedestrians)
-        self.vars["loop_pedestrians"] = looping
-        ttk.Checkbutton(
-            tab, text="Loop pedestrians",
-            variable=looping, command=self.schedule,
-        ).grid(row=r, column=0, columnspan=3, sticky="w", pady=(6, 0))
-        r += 1
 
         seed_f = ttk.Frame(tab)
         seed_f.grid(row=r, column=0, columnspan=3, sticky="w", pady=(6, 0)); r += 1
@@ -2858,13 +4269,40 @@ class App:
         fv = tk.IntVar(value=self.p.anim_fps)
         self.vars["anim_fps"] = fv
         ttk.Spinbox(anim_f, from_=1, to=60, width=4, textvariable=fv).pack(side="left", padx=(4, 10))
-        ttk.Label(anim_f, text="Cycles").pack(side="left")
-        cv = tk.IntVar(value=self.p.anim_cycles)
-        self.vars["anim_cycles"] = cv
-        ttk.Spinbox(anim_f, from_=1, to=500, width=4, textvariable=cv).pack(side="left", padx=4)
-        ttk.Label(tab, text="(12 frames per walk cycle)", foreground="#666").grid(row=r, column=0, columnspan=3, sticky="w"); r += 1
+        ttk.Label(anim_f, text="Shot length (seconds)").pack(side="left")
+        duration = tk.DoubleVar(value=self.p.anim_duration)
+        self.vars["anim_duration"] = duration
+        duration_entry = ttk.Spinbox(
+            anim_f, from_=0.01, to=3600, increment=0.1, width=7,
+            textvariable=duration, command=self.schedule)
+        duration_entry.pack(side="left", padx=4)
+        duration_entry.bind("<Return>", self._validate_shot_duration)
+        duration_entry.bind("<FocusOut>", self._validate_shot_duration)
 
         self._animate_checkbox(tab, r)
+
+    def _build_shadow_tab(self, tab):
+        r = 0
+        for key, label in (("master_shadows_enabled", "Show all shadows"),
+                           ("shadows_enabled", "Show character shadows")):
+            variable = tk.BooleanVar(value=getattr(self.p, key))
+            self.vars[key] = variable
+            ttk.Checkbutton(tab, text=label, variable=variable,
+                            command=self.schedule).grid(row=r, column=0, columnspan=3, sticky="w")
+            r += 1
+        style = tk.StringVar(value=self.p.shadow_style)
+        self.vars["shadow_style"] = style
+        styles = ttk.Frame(tab)
+        styles.grid(row=r, column=0, columnspan=3, sticky="w", pady=(0, 6)); r += 1
+        for value, label in (("contact", "Contact"), ("cast", "Cast")):
+            ttk.Radiobutton(styles, text=label, value=value, variable=style,
+                            command=self.schedule).pack(side="left", padx=(0, 8))
+        for key, label, lo, hi in (
+                ("shadow_angle", "Direction (world degrees)", 0, 360),
+                ("shadow_length", "Length (% of original)", 25, 300),
+                ("shadow_sharpness", "Sharpness (100 = hard)", 0, 100),
+                ("shadow_offset", "Distance from feet (% of height)", -100, 100)):
+            r = self._slider(tab, r, key, label, lo, hi, float)
 
     def _animate_checkbox(self, tab, row):
         ttk.Checkbutton(tab, text="▶ Animate preview", variable=self.vars["animate_preview"],
@@ -2893,15 +4331,35 @@ class App:
         ttk.Label(parent, text=label).grid(row=r, column=0, columnspan=3, sticky="w"); r += 1
         v = tk.DoubleVar(value=getattr(self.p, key))
         self.vars[key] = v
-        val_lbl = ttk.Label(parent, width=6, anchor="e")
+        text = tk.StringVar()
 
         def on_change(*_):
             x = v.get()
-            val_lbl.config(text=str(int(round(x))) if typ is int else f"{x:.2f}")
+            text.set(str(int(round(x))) if typ is int else str(x))
             self.schedule()
 
+        def commit(*_):
+            try:
+                value = typ(text.get())
+                if not math.isfinite(value) or not lo <= value <= hi:
+                    raise ValueError
+            except ValueError:
+                messagebox.showerror(
+                    "Invalid value",
+                    f"{label} must be {'a whole number' if typ is int else 'a number'} "
+                    f"between {lo} and {hi}.",
+                    parent=self.root,
+                )
+                on_change()
+                return
+            v.set(value)
+
         ttk.Scale(parent, from_=lo, to=hi, variable=v, length=220).grid(row=r, column=0, columnspan=2, sticky="ew")
-        val_lbl.grid(row=r, column=2, sticky="e")
+        spinbox = ttk.Spinbox(parent, from_=lo, to=hi, increment=1 if typ is int else 0.01,
+                              width=8, textvariable=text, command=commit)
+        spinbox.grid(row=r, column=2, sticky="e")
+        spinbox.bind("<Return>", commit)
+        spinbox.bind("<FocusOut>", commit)
         v.trace_add("write", on_change)
         on_change()
         return r + 1
@@ -2921,6 +4379,7 @@ class App:
 
     def read_params(self):
         p = self.p
+        previous_layout = building_layout_settings(p)
         try:
             p.width = max(16, int(self.vars["width"].get()))
             p.height = max(16, int(self.vars["height"].get()))
@@ -2928,18 +4387,32 @@ class App:
             pass
         p.mode = self.vars["mode"].get()
         for key in ("angle", "zoom", "tilt", "camera_shift", "stripe_width", "stripe_gap", "depth",
-                    "stripe_wobble", "background_zoom"):
+                    "stripe_wobble", "background_zoom", "road_width", "sidewalk_width",
+                    "slab_length", "curb_shadow", "sky_horizon",
+                    "shadow_angle", "shadow_length", "shadow_sharpness", "shadow_offset"):
             setattr(p, key, float(self.vars[key].get()))
+        p.sidewalks_enabled = bool(self.vars["sidewalks_enabled"].get())
+        p.grass_enabled = bool(self.vars["grass_enabled"].get())
+        p.sky_enabled = bool(self.vars["sky_enabled"].get())
+        p.building_settings = replace(p.building_settings, enabled=self.building_enabled.get())
+        layout = building_layout_settings(p)
+        if (not self._loading and p.buildings
+                and previous_layout.road_mode == layout.road_mode
+                and (previous_layout.road_width != layout.road_width
+                     or previous_layout.sidewalk_width != layout.sidewalk_width)):
+            p.buildings = building_geometry.align_to_sidewalk(
+                p.buildings, previous_layout, layout)
         p.background_animated = bool(self.vars["background_animated"].get())
         p.stripes_animated = bool(self.vars["stripes_animated"].get())
         p.background_perspective = bool(self.vars["background_perspective"].get())
         p.stripe_count = int(round(self.vars["stripe_count"].get()))
         p.crowd_enabled = bool(self.vars["crowd_enabled"].get())
-        p.loop_pedestrians = bool(self.vars["loop_pedestrians"].get())
         p.shadows_enabled = bool(self.vars["shadows_enabled"].get())
+        p.master_shadows_enabled = bool(self.vars["master_shadows_enabled"].get())
         p.shadow_style = self.vars["shadow_style"].get()
         p.crowd_count = int(round(self.vars["crowd_count"].get()))
-        for key in ("person_size", "size_var", "crowd_speed"):
+        for key in ("person_size", "size_var", "crowd_speed",
+                    "crowd_personal_space", "crowd_steering_strength"):
             setattr(p, key, float(self.vars[key].get()))
         p.dog_enabled = bool(self.vars["dog_enabled"].get())
         p.dog_blink = bool(self.vars["dog_blink"].get())
@@ -2950,13 +4423,18 @@ class App:
         return p
 
     def _read_animation_settings(self, p):
-        for key in ("crowd_seed", "anim_fps", "anim_cycles"):
+        for key in ("crowd_seed", "anim_fps"):
             try:
                 setattr(p, key, max(0, int(self.vars[key].get())))
             except (tk.TclError, ValueError):
                 pass
+        try:
+            duration = float(self.vars["anim_duration"].get())
+            if math.isfinite(duration) and 0.01 <= duration <= 3600:
+                p.anim_duration = duration
+        except (tk.TclError, ValueError):
+            pass
         p.anim_fps = max(1, p.anim_fps)
-        p.anim_cycles = max(1, p.anim_cycles)
 
     def schedule(self):
         if self._rendering:
@@ -2969,25 +4447,98 @@ class App:
         if hasattr(self, "edit_label"):
             self._editor_changed()
 
+    def _motion_options_changed(self):
+        if self._anim_job is not None and self._viewer_playing:
+            self.root.after_cancel(self._anim_job)
+            self._anim_job = None
+            self._viewer_playing = False
+            self.vars["animate_preview"].set(False)
+            self.viewer_play_button.config(text="Play")
+        self._scrub_frame = min(self._preview_frame, self._timeline_frames() - 1)
+        self._anim_t = self._scrub_frame
+        self.viewer_frame_var.set(self._scrub_frame)
+        self.viewer_frame_label.set(
+            f"Frame {self._scrub_frame + 1}/{self._timeline_frames()}")
+        self._pending_preview = None
+        if self._future is not None and self._work_kind == "preview":
+            self._worker_cancel.set()
+        self.schedule()
+
+    def _viewer_scrub(self, value):
+        try:
+            frame = int(round(float(value)))
+        except (TypeError, ValueError, tk.TclError):
+            return
+        frame = max(0, min(self._timeline_frames() - 1, frame))
+        if self._viewer_playing:
+            self._viewer_play()
+        self._scrub_frame = frame
+        self._anim_t = frame
+        self.viewer_frame_var.set(frame)
+        self.viewer_frame_label.set(f"Frame {frame + 1}/{self._timeline_frames()}")
+        if self._pedestrian_tab_active():
+            self._draw_timeline()
+        self.update_preview()
+
+    def _viewer_play(self):
+        if self._viewer_playing:
+            if self._anim_job is not None:
+                self.root.after_cancel(self._anim_job)
+                self._anim_job = None
+            self._viewer_playing = False
+            self.vars["animate_preview"].set(False)
+            self._scrub_frame = self._preview_frame
+            self._anim_t = self._scrub_frame
+            self.viewer_frame_var.set(self._scrub_frame)
+            self.viewer_frame_label.set(
+                f"Frame {self._scrub_frame + 1}/{self._timeline_frames()}")
+            self.viewer_play_button.config(text="Play")
+            return
+        if self._preview_frame >= self._timeline_frames() - 1:
+            self._scrub_frame = self._anim_t = 0
+        else:
+            self._scrub_frame = self._anim_t = self._preview_frame
+        self._motion_origin = self._anim_t
+        self._motion_clock = time.perf_counter()
+        self._viewer_playing = True
+        self.vars["animate_preview"].set(True)
+        self.viewer_play_button.config(text="Pause")
+        self.update_preview()
+        self._anim_tick()
+
     def update_preview(self):
         self._job = None
         if self._rendering:
             return
         p = replace(self.read_params())
         frame = (self._anim_t if self.vars["animate_preview"].get()
-                 else self._scrub_frame if self._pedestrian_tab_active() else 0)
-        if p.custom_pedestrians or self._pedestrian_tab_active():
-            frame = min(frame, self._timeline_frames() - 1)
+                 else self._scrub_frame)
+        frame = min(frame, shot_frame_count(p) - 1)
+        self._scrub_frame = frame if not self.vars["animate_preview"].get() else self._scrub_frame
+        self.viewer_scale.configure(to=max(0, shot_frame_count(p) - 1))
+        self.viewer_frame_var.set(frame)
+        self.viewer_frame_label.set(f"Frame {frame + 1}/{shot_frame_count(p)}")
         cw = max(50, self.canvas.winfo_width())
         ch = max(50, self.canvas.winfo_height())
         s = min(cw / p.width, ch / p.height, 1.0)
         pw, ph = max(1, int(p.width * s)), max(1, int(p.height * s))
         self._preview_revision += 1
-        preview = (_pet_preview_images if self._positioning_pet and self._pedestrian_tab_active()
-                   else _preview_images)
+        if self.motion_preview_var.get():
+            preview = _motion_preview_images
+            args = (p, pw, ph, frame, self.motion_detail_var.get(),
+                    self.motion_trails_var.get())
+        else:
+            preview = (_pet_preview_images if self._positioning_pet and self._pedestrian_tab_active()
+                       else _preview_images)
+            args = (p, pw, ph, frame)
         self._pending_preview = (
-            "preview", partial(_background_call, preview, (p, pw, ph, frame)),
+            "preview", partial(_preview_call, preview, args),
             (self._preview_revision, p, pw, ph, frame, cw, ch))
+        if self.motion_preview_var.get():
+            self.canvas.delete("motion_wait")
+            self.canvas.create_text(
+                cw // 2, ch // 2, text="Preparing motion preview…",
+                fill="white", tags="motion_wait")
         self._ensure_worker_poll()
 
     def _stop_preview_on_error(self, error):
@@ -2995,6 +4546,9 @@ class App:
             self.root.after_cancel(self._anim_job)
             self._anim_job = None
         self.vars["animate_preview"].set(False)
+        self._viewer_playing = False
+        self.viewer_play_button.config(text="Play")
+        self.canvas.delete("motion_wait")
         self._preview_bg = None
         self.status.config(text="Preview failed.")
         messagebox.showerror("Preview failed", str(error), parent=self.root)
@@ -3008,12 +4562,16 @@ class App:
 
     def _toggle_anim_preview(self):
         if self.vars["animate_preview"].get():
+            self._viewer_playing = False
+            self.viewer_play_button.config(text="Play")
             if self._anim_job is None:
                 if self._pedestrian_tab_active():
                     self._anim_t = self._scrub_frame
                     self.update_preview()
                 self._anim_tick()
         else:
+            self._viewer_playing = False
+            self.viewer_play_button.config(text="Play")
             if self._anim_job is not None:
                 self.root.after_cancel(self._anim_job)
                 self._anim_job = None
@@ -3033,10 +4591,29 @@ class App:
         delay = 15
         if (not self._rendering and self._job is None and self._future is None
                 and self._pending_preview is None):
-            self._anim_t += 1
+            if self._viewer_playing:
+                elapsed = max(0, time.perf_counter() - self._motion_clock)
+                self._anim_t = min(
+                    self._timeline_frames() - 1,
+                    self._motion_origin + round(elapsed * p.anim_fps))
+                if self._anim_t == self._timeline_frames() - 1:
+                    if self._preview_frame == self._anim_t:
+                        self.vars["animate_preview"].set(False)
+                        self._viewer_playing = False
+                        self._scrub_frame = self._anim_t
+                        self.viewer_frame_var.set(self._anim_t)
+                        self.viewer_frame_label.set(
+                            f"Frame {self._anim_t + 1}/{self._timeline_frames()}")
+                        self.viewer_play_button.config(text="Play")
+                        return
+            elif self.motion_preview_var.get():
+                elapsed = max(0, time.perf_counter() - self._motion_clock)
+                self._anim_t = (self._motion_origin
+                                + round(elapsed * p.anim_fps)) % self._timeline_frames()
+            else:
+                self._anim_t = (self._anim_t + 1) % self._timeline_frames()
+            self._scrub_frame = self._anim_t
             if p.custom_pedestrians or self._pedestrian_tab_active():
-                self._anim_t %= self._timeline_frames()
-                self._scrub_frame = self._anim_t
                 self._draw_timeline()
             self.update_preview()
             delay = max(1, round(1000 / p.anim_fps))
@@ -3066,7 +4643,8 @@ class App:
         p = replace(self.read_params())
         if not (self._crowd_on(p) or any(spec.route for spec in p.custom_pedestrians) or p.dog_enabled or
                 (p.stripe_wobble > 0 and (p.background_animated or p.stripes_animated)) or
-                (p.background_animated and len(p.background_images) > 1)):
+                (p.background_animated and len(p.background_images) > 1) or
+                (p.building_settings.enabled and p.buildings and p.building_settings.wall_boil)):
             messagebox.showinfo("Nothing to animate", "Place a custom pedestrian, enable the crowd or dog, or animate the background or stripes.")
             return
         path = filedialog.asksaveasfilename(
@@ -3078,7 +4656,7 @@ class App:
         self._render_directory = Path(base).parent
         self._animation_base = base
         self._render_written = 0
-        self._render_total = p.anim_cycles * crowd.FRAME_COUNT
+        self._render_total = shot_frame_count(p)
         self._begin_operation("animation", partial(_export_animation, p, base))
 
 

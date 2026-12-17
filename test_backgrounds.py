@@ -10,7 +10,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageColor
 
 import crosswalk_generator as app
 from test_sequences import _ThreadWorker
@@ -270,6 +270,304 @@ class BackgroundTests(unittest.TestCase):
             self.assertEqual(app.load_defaults().shadow_style, "cast")
             defaults.write_text('{"shadow_style": "contact"}', encoding="utf-8")
             self.assertEqual(app.load_defaults().shadow_style, "contact")
+
+    def world_params(self):
+        path = self.directory / "gray.png"
+        Image.new("RGB", (32, 32), (128, 128, 128)).save(path)
+        return replace(self.params, width=256, height=256, tilt=0, zoom=12,
+                       road_width=4, sidewalk_width=1, slab_length=1,
+                       sidewalks_enabled=True, grass_enabled=True, curb_shadow=0,
+                       background_images=(str(path),))
+
+    def ground_pixel(self, image, params, x, y, *, road_local=True):
+        cam = app.Camera(params, image.width, image.height)
+        if road_local:
+            x, y = app.crowd.scene_point(params, x, y)
+        sx, sy = cam.project(cam.to_cam(x, y))
+        return image.getpixel((int(sx), int(sy)))
+
+    def test_world_disabled_preserves_original_pixels(self):
+        p = self.world_params()
+        p.sidewalks_enabled = p.grass_enabled = False
+        for mode in ("single", "cross"):
+            p.mode = mode
+            expected = app.render(p, supersample=1)
+            with patch.object(app, "_draw_world", side_effect=AssertionError("World must be bypassed")):
+                p.road_width, p.sidewalk_width = 1, 4
+                p.sidewalk_color = "#123456"
+                self.assertEqual(app.render(p, supersample=1).tobytes(), expected.tobytes())
+
+    def test_world_surface_placement_toggle_combinations_and_seams(self):
+        p = self.world_params()
+        for mode in ("single", "cross"):
+            for sidewalks, grass in ((True, True), (True, False), (False, True)):
+                with self.subTest(mode=mode, sidewalks=sidewalks, grass=grass):
+                    p.mode, p.sidewalks_enabled, p.grass_enabled = mode, sidewalks, grass
+                    with patch.object(app, "_stripe_runs", return_value=[]):
+                        image = app.render(p, supersample=1)
+                    road = self.ground_pixel(image, p, 0.5, 0.5)
+                    self.assertEqual(road, (128, 128, 128))
+                    beyond = self.ground_pixel(image, p, 4.5, 4.5)
+                    self.assertEqual(beyond == road, not grass)
+                    if grass:
+                        self.assertGreater(beyond[1], beyond[0])
+                    slab = self.ground_pixel(image, p, 2.5, 3.5)
+                    if sidewalks:
+                        self.assertGreater(slab[0], slab[2])
+                        self.assertNotEqual(slab, road)
+                        joint = self.ground_pixel(image, p, 2.5, 4 if mode == "cross" else 3)
+                        self.assertLess(sum(joint), sum(slab))
+                    else:
+                        self.assertGreater(slab[1], slab[0])
+                    if mode == "cross":
+                        self.assertEqual(self.ground_pixel(image, p, 4.5, 0.5), road)
+
+    def test_world_clips_stripes_and_pencil_to_road_width(self):
+        p = self.world_params()
+        for mode in ("single", "cross"):
+            for stripe_count in (0, 16):
+                p.mode, p.stripe_count = mode, stripe_count
+                with self.subTest(mode=mode, stripe_count=stripe_count):
+                    painted = app.render(p, supersample=1)
+                    with patch.object(app, "_stripe_runs", return_value=[]):
+                        unpainted = app.render(p, supersample=1)
+                    a, b = np.asarray(painted), np.asarray(unpainted)
+                    changed = np.any(a != b, axis=2)
+                    self.assertTrue(changed.any())
+                    cam = app.Camera(p, 256, 256)
+                    x, y = app._ground_coordinates(cam, 0, 256)
+                    x, y = app.crowd.road_point(p, x, y)
+                    outside = np.abs(x) > p.road_width / 2
+                    if mode == "cross":
+                        outside &= np.abs(y) > p.road_width / 2
+                    self.assertFalse(changed[outside].any())
+
+    def test_cross_mode_crossings_connect_to_corner_sidewalks(self):
+        p = replace(self.world_params(), mode="cross")
+        painted = app.render(p, supersample=1)
+        with patch.object(app, "_stripe_runs", return_value=[]):
+            unpainted = app.render(p, supersample=1)
+        for x, y in ((0, 2.5), (0, -2.5), (2.5, 0), (-2.5, 0)):
+            with self.subTest(x=x, y=y):
+                self.assertNotEqual(self.ground_pixel(painted, p, x, y),
+                                    self.ground_pixel(unpainted, p, x, y))
+        for x, y in ((2, 0), (-2, 0), (0, 2), (0, -2)):
+            with self.subTest(central=(x, y)):
+                self.assertNotEqual(self.ground_pixel(painted, p, x, y, road_local=False),
+                                    self.ground_pixel(unpainted, p, x, y, road_local=False))
+        self.assertEqual(self.ground_pixel(painted, p, 0, 0),
+                         self.ground_pixel(unpainted, p, 0, 0))
+
+    def test_corner_layout_keeps_central_orientation_in_both_previews(self):
+        for angle in (0, 30, 90):
+            p = replace(self.world_params(), mode="cross", depth=.8, angle=angle)
+            renderer = app.ShotRenderer(p, supersample=1)
+            textured = renderer.frame(0)
+            motion = renderer._motion_background()
+            with patch.object(app, "_stripe_runs", return_value=[]):
+                unpainted = app.render(p, supersample=1)
+            for image in (textured, motion):
+                with self.subTest(angle=angle, preview=image is motion):
+                    self.assertEqual(self.ground_pixel(image, p, 4, 0), (128, 128, 128))
+                    self.assertNotEqual(self.ground_pixel(image, p, 4, 0, road_local=False),
+                                        (128, 128, 128))
+                    for x, y in ((2, 0), (-2, 0), (0, 2), (0, -2)):
+                        self.assertEqual(self.ground_pixel(image, p, x, y, road_local=False),
+                                         ImageColor.getrgb(p.stripe_color))
+                        self.assertNotEqual(
+                            self.ground_pixel(textured, p, x, y, road_local=False),
+                            self.ground_pixel(unpainted, p, x, y, road_local=False))
+
+    def test_world_shadows_are_local_and_can_be_disabled(self):
+        p = self.world_params()
+        for mode in ("single", "cross"):
+            p.mode = mode
+            with self.subTest(mode=mode), patch.object(app, "_stripe_runs", return_value=[]):
+                first = app.render(p, supersample=1)
+                p.curb_shadow = 0.3
+                shaded = app.render(p, supersample=1)
+                p.curb_shadow = 0
+                self.assertEqual(app.render(p, supersample=1).tobytes(), first.tobytes())
+                a, b = np.asarray(first), np.asarray(shaded)
+                changed = np.any(a != b, axis=2)
+                self.assertTrue(changed.any())
+                self.assertLess(changed.sum(), 0.05 * changed.size)
+                self.assertTrue((b[changed] <= a[changed]).all())
+                self.assertEqual(self.ground_pixel(shaded, p, 2.5, 3.5),
+                                 self.ground_pixel(first, p, 2.5, 3.5))
+
+    def test_curb_shadow_controls_and_master_switch(self):
+        p = replace(self.world_params(), curb_shadow=0.8, shadows_enabled=False)
+        with patch.object(app, "_stripe_runs", return_value=[]):
+            default = app.render(p, supersample=1)
+            disabled = app.render(replace(p, master_shadows_enabled=False), supersample=1)
+            no_curb = app.render(replace(p, curb_shadow=0), supersample=1)
+            self.assertEqual(disabled.tobytes(), no_curb.tobytes())
+            self.assertNotEqual(default.tobytes(), no_curb.tobytes())
+            for changes in ({"shadow_angle": 180}, {"shadow_length": 300},
+                            {"shadow_sharpness": 0}):
+                with self.subTest(changes=changes):
+                    changed = app.render(replace(p, **changes), supersample=1)
+                    self.assertNotEqual(default.tobytes(), changed.tobytes())
+
+    def test_curb_shadow_direction_and_soft_edges_across_row_chunks(self):
+        p = replace(self.world_params(), curb_shadow=0.8, shadow_length=300,
+                    shadow_angle=0, shadow_sharpness=0)
+        with patch.object(app, "_stripe_runs", return_value=[]):
+            right = app.render(p, supersample=1)
+            left = app.render(replace(p, shadow_angle=180), supersample=1)
+            self.assertLess(self.ground_pixel(right, p, 3.1, 0)[0],
+                            self.ground_pixel(left, p, 3.1, 0)[0])
+            self.assertGreater(self.ground_pixel(right, p, -3.1, 0)[0],
+                               self.ground_pixel(left, p, -3.1, 0)[0])
+            cam = app.Camera(p, p.width, p.height)
+            x = int(cam.project(cam.to_cam(3.1, 0))[0])
+            for boundary in (32, 64, 96, 128, 160, 192, 224):
+                self.assertEqual(right.getpixel((x, boundary - 1)),
+                                 right.getpixel((x, boundary)))
+
+    def test_shadow_settings_refresh_preview_and_match_export(self):
+        p = replace(self.world_params(), curb_shadow=0.8, shadow_angle=180,
+                    shadow_length=300, shadow_sharpness=30, anim_cycles=1)
+        _, preview = app._preview_images(p, p.width, p.height, 0)
+        renderer = app.ShotRenderer(p, supersample=2)
+        self.assertEqual(preview.tobytes(), renderer.frame(0).tobytes())
+        _, changed = app._preview_images(replace(p, shadow_angle=0), p.width, p.height, 0)
+        self.assertNotEqual(preview.tobytes(), changed.tobytes())
+        sequence = app.Sequence("Shadow", [app.Shot(p)])
+        exported = next(app.sequence_outputs(sequence, self.directory))[1]
+        self.assertEqual(exported.tobytes(), app.ShotRenderer(p).frame(0).tobytes())
+
+    def test_world_tints_opaque_texture_and_retains_variation(self):
+        p = self.world_params()
+        path = self.directory / "contrast.png"
+        source = Image.new("RGB", (64, 64))
+        source.putdata([(x * 4, 0, 0) for y in range(64) for x in range(64)])
+        source.save(path)
+        p.background_images = (str(path),)
+        p.background_perspective = False
+        with patch.object(app, "_stripe_runs", return_value=[]):
+            image = app.render(p, supersample=1)
+        grass = image.crop((0, 0, 40, 256))
+        pixels = np.asarray(grass)
+        self.assertTrue((pixels[..., 1] > pixels[..., 0]).all())
+        self.assertGreater(pixels[..., 1].max(), pixels[..., 1].min())
+
+    def test_sky_horizon_keeps_background_texture_and_ground_unchanged(self):
+        p = self.world_params()
+        path = self.directory / "sky-texture.png"
+        source = Image.new("RGB", (64, 64))
+        source.putdata([(x * 4, x * 4, x * 4) for y in range(64) for x in range(64)])
+        source.save(path)
+        p.background_images = (str(path),)
+        p.background_perspective = False
+        ground = app.render(p, supersample=1)
+        p.sky_enabled, p.sky_horizon, p.sky_color = True, 50, "#4080ff"
+        image = app.render(p, supersample=1)
+        sky = np.asarray(image)[:128]
+        self.assertTrue((sky[..., 2] > sky[..., 1]).all())
+        self.assertGreater(np.ptp(sky[:, :, 0]), 0)
+        self.assertEqual(image.crop((0, 128, 256, 256)).tobytes(),
+                         ground.crop((0, 128, 256, 256)).tobytes())
+        p.sky_horizon = 0
+        self.assertEqual(app.render(p, supersample=1).tobytes(), ground.tobytes())
+        p.sky_horizon = 100
+        self.assertTrue((np.asarray(app.render(p, supersample=1))[..., 2] >
+                         np.asarray(app.render(p, supersample=1))[..., 1]).all())
+
+    def test_sky_uses_texture_but_ignores_camera_projection(self):
+        p = replace(self.world_params(), sky_enabled=True, sky_horizon=75,
+                    background_images=self.paths, background_perspective=True,
+                    sky_color="#4080ff")
+        first = app.render(p, supersample=1, frame=0)
+        second = app.render(p, supersample=1, frame=2)
+        red_sky = first.crop((0, 0, 256, 192)).getpixel((128, 96))[0]
+        blue_sky = second.crop((0, 0, 256, 192)).getpixel((128, 96))[0]
+        self.assertGreater(red_sky, blue_sky)
+
+        p.background_animated = False
+        p.angle, p.tilt, p.camera_shift = 120, 65, -30
+        camera_first = app.render(p, supersample=1, frame=0)
+        p.angle, p.tilt, p.camera_shift = 37, 45, 20
+        camera_second = app.render(p, supersample=1, frame=2)
+        self.assertEqual(camera_first.crop((0, 0, 256, 192)).tobytes(),
+                         camera_second.crop((0, 0, 256, 192)).tobytes())
+
+    def test_world_camera_and_texture_holds_match_shot_renderer(self):
+        p = self.world_params()
+        p.background_images = self.paths
+        p.stripe_wobble = 0.5
+        p.background_animated = False
+        p.stripes_animated = False
+        for perspective, angle, tilt, shift in (
+                (False, 37, 45, 20), (True, 120, 65, -30), (True, 0, 0, 0)):
+            with self.subTest(perspective=perspective, angle=angle):
+                p.background_perspective, p.angle, p.tilt, p.camera_shift = perspective, angle, tilt, shift
+                renderer = app.ShotRenderer(p, supersample=1)
+                first = renderer.frame(0)
+                self.assertEqual(first.tobytes(), app.render(p, supersample=1).tobytes())
+                self.assertEqual(renderer.frame(2).tobytes(), first.tobytes())
+                p.background_animated = True
+                animated = app.ShotRenderer(p, supersample=1)
+                self.assertEqual(animated.frame(2).tobytes(), app.render(p, supersample=1, frame=2).tobytes())
+                self.assertNotEqual(animated.frame(2).tobytes(), first.tobytes())
+                p.background_animated = False
+
+    def test_world_minimum_slabs_remain_visible_under_camera_projection(self):
+        p = self.world_params()
+        p.sidewalk_width, p.slab_length = 0.2, 0.25
+        p.mode, p.tilt, p.angle, p.camera_shift = "cross", 45, 30, 10
+        cam = app.Camera(p, 256, 256)
+        with patch.object(app, "_stripe_runs", return_value=[]):
+            image = app.render(p, supersample=1)
+        found = []
+        for x, y in ((2.1, 2.575), (-2.1, -2.575), (2.575, -2.1)):
+            sx, sy = cam.project(cam.to_cam(*app.crowd.scene_point(p, x, y)))
+            if 0 <= sx < 256 and 0 <= sy < 256:
+                pixel = self.ground_pixel(image, p, x, y)
+                found.append(pixel)
+                self.assertGreater(pixel[0], pixel[2])
+                self.assertGreater(sum(pixel), 300)
+        self.assertTrue(found)
+
+    def test_world_preview_still_animation_and_sequence_exports(self):
+        p = self.world_params()
+        p.width = p.height = 64
+        p.background_images = self.paths
+        p.mode = "cross"
+        p.sky_enabled, p.sky_horizon = True, 35
+        root = tk.Tk()
+        root.withdraw()
+        self.addCleanup(root.destroy)
+        with patch.object(app, "load_defaults", return_value=p), \
+             patch.object(app, "_BackgroundWorker", _ThreadWorker):
+            ui = app.App(root)
+        self.addCleanup(self.cleanup_ui, ui)
+        root.after_cancel(ui._job)
+        ui._job = None
+        background, preview = app._preview_images(p, 64, 64, 2)
+        self.assertEqual(preview.tobytes(), app.render(p, supersample=2, frame=2).tobytes())
+        self.assertEqual(background.tobytes(), preview.tobytes())
+        ui._preview_frame = 2
+        still = self.directory / "world-still.png"
+        with patch.object(app.filedialog, "asksaveasfilename", return_value=str(still)), \
+             patch.object(app.messagebox, "showerror") as error:
+            ui.save()
+        error.assert_not_called()
+        expected = app.render(p, frame=2)
+        with Image.open(still) as image:
+            self.assertEqual(image.tobytes(), expected.tobytes())
+        sequence = app.Sequence("World", [app.Shot(p)])
+        self.assertEqual(app._export_sequence(sequence, self.directory, ui._worker_cancel,
+                                             lambda progress: None), "Complete")
+        with Image.open(self.directory / "World_shot1.0003.png") as image:
+            self.assertEqual(image.tobytes(), expected.tobytes())
+        base = str(self.directory / "world-animation")
+        self.assertEqual(app._export_animation(p, base, ui._worker_cancel,
+                                              lambda progress: None), "Complete")
+        with Image.open(self.directory / "world-animation_0003.png") as image:
+            self.assertEqual(image.tobytes(), expected.tobytes())
+        self.assertTrue((self.directory / "world-animation.gif").exists())
 
     def test_preview_selection_and_animation_export(self):
         root = tk.Tk()

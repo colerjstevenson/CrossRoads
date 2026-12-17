@@ -1,0 +1,92 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1580" viewBox="0 0 1600 1580">
+  <defs>
+    <pattern id="checker" width="16" height="16" patternUnits="userSpaceOnUse"><rect width="16" height="16" fill="#fff"/><path d="M0 0h8v8H0zM8 8h8v8H8z" fill="#e7e7e5"/></pattern>
+    <pattern id="brick" width="40" height="20" patternUnits="userSpaceOnUse"><rect width="40" height="20" fill="#c48672"/><path d="M0 0h40 M0 10h40 M20 0v10 M0 10v10 M40 10v10" fill="none" stroke="#996152" stroke-width="1.5"/></pattern>
+    <pattern id="plaster" width="30" height="30" patternUnits="userSpaceOnUse"><rect width="30" height="30" fill="#b9b4a3"/><path d="M3 8l9 -2 M17 18l7 -1 M5 26l5 -1" stroke="#a49e8c" stroke-width="1.5"/></pattern>
+    <g id="window-a"><rect width="45" height="60" fill="#f3dcc0" stroke="#6b4c42" stroke-width="3"/><rect x="6" y="6" width="33" height="48" fill="#92c3c4"/><path d="M22.5 6v48 M6 29h33" stroke="#f3dcc0" stroke-width="3"/><path d="M9 19l9 -9 M26 47l8 -8" stroke="#dff4ef" stroke-width="2"/><path d="M-2 60h49" stroke="#6b4c42" stroke-width="3"/></g>
+    <g id="window-b"><path d="M0 60V16a22.5 16 0 0 1 45 0v44z" fill="#ead1ae" stroke="#6b4c42" stroke-width="3"/><path d="M6 54V17a16.5 11 0 0 1 33 0v37z" fill="#8bbec2"/><path d="M22.5 7v47 M6 30h33" stroke="#ead1ae" stroke-width="3"/></g>
+    <g id="display"><rect width="64" height="80" fill="#75554b" stroke="#583f39" stroke-width="3"/><rect x="6" y="6" width="52" height="68" fill="#95c7c7"/><path d="M32 6v68" stroke="#e9d8bd" stroke-width="3"/><path d="M9 37l19 -23 M37 64l15 -18" stroke="#e0f6f1" stroke-width="2.5"/></g>
+    <g id="door-a"><rect width="32" height="96" fill="#765244" stroke="#503c35" stroke-width="3"/><rect x="5" y="6" width="22" height="37" fill="#9bc5c3"/><rect x="6" y="52" width="20" height="33" fill="#966b58"/><circle cx="25" cy="50" r="2" fill="#f5d477"/></g>
+    <g id="door-b"><path d="M0 96V18a16 18 0 0 1 32 0v78z" fill="#85594b" stroke="#503c35" stroke-width="3"/><path d="M5 89V19a11 12 0 0 1 22 0v70z" fill="#aa7760"/><circle cx="25" cy="52" r="2" fill="#f5d477"/></g>
+    <g id="awning"><path d="M0 29l8 -27h80l8 27z" fill="#bd6555" stroke="#7b4d41" stroke-width="3"/><path d="M24 3l-4 25 M43 3l-1 25 M61 3l2 25 M80 3l5 25" stroke="#f6dbc0" stroke-width="6"/><path d="M0 29h96" stroke="#7b4d41" stroke-width="4"/></g>
+    <g id="sign"><rect width="96" height="24" rx="2" fill="#efd5b2" stroke="#795449" stroke-width="3"/><text x="48" y="17" text-anchor="middle" font-family="Arial, sans-serif" font-size="12" font-weight="bold" fill="#795449">SHOP</text></g>
+    <g id="cap-a"><path d="M0 35h210V20h-8v-9H8v9H0z" fill="#eacbb0" stroke="#87594b" stroke-width="3"/><path d="M8 11h194 M3 22h204" stroke="#fff0dc" stroke-width="3"/></g>
+    <g id="cap-b"><path d="M0 35h210V24h-20V12h-25V4H45v8H20v12H0z" fill="#e1bb9e" stroke="#87594b" stroke-width="3"/><path d="M20 24h170 M45 12h120" stroke="#fff0dc" stroke-width="3"/></g>
+  </defs>
+  <rect width="1600" height="1580" fill="#f7f4ed"/>
+  <g font-family="Arial, sans-serif" fill="#2f4140">
+    <text x="50" y="55" font-size="35" font-weight="bold">Modular buildings: separate artwork pieces</text>
+    <text x="52" y="88" font-size="19" fill="#63716d">The app would arrange these using predefined templates. Dimensions below are proposed, not implemented.</text>
+
+    <rect x="40" y="110" width="1520" height="390" rx="14" fill="#fff" stroke="#d8d6cc" stroke-width="2"/>
+    <text x="70" y="150" font-size="24" font-weight="bold">1. Walls only — no windows, doors, or shop details</text>
+    <text x="70" y="178" font-size="17" fill="#63716d">Two matching materials shown. Each material needs a front and side for the ground and upper floors.</text>
+    <rect x="90" y="205" width="210" height="140" fill="url(#brick)" stroke="#885a4b" stroke-width="3"/>
+    <rect x="330" y="205" width="210" height="140" fill="url(#plaster)" stroke="#888578" stroke-width="3"/>
+    <text x="90" y="370" font-size="18" font-weight="bold">Ground fronts: 768 x 512</text>
+    <text x="90" y="395" font-size="16" fill="#63716d">2 designs: brick + plaster</text>
+    <rect x="600" y="240" width="210" height="105" fill="url(#brick)" stroke="#885a4b" stroke-width="3"/>
+    <rect x="840" y="240" width="210" height="105" fill="url(#plaster)" stroke="#888578" stroke-width="3"/>
+    <text x="600" y="370" font-size="18" font-weight="bold">Upper fronts: 768 x 384</text>
+    <text x="600" y="395" font-size="16" fill="#63716d">2 matching designs</text>
+    <rect x="1110" y="205" width="140" height="140" fill="url(#brick)" stroke="#885a4b" stroke-width="3"/>
+    <rect x="1280" y="240" width="140" height="105" fill="url(#brick)" stroke="#885a4b" stroke-width="3"/>
+    <text x="1110" y="370" font-size="18" font-weight="bold">Sides: matching materials</text>
+    <text x="1110" y="395" font-size="16" fill="#63716d">Ground: 512 x 512</text>
+    <text x="1110" y="419" font-size="16" fill="#63716d">Upper: 512 x 384</text>
+    <text x="90" y="456" font-size="17" fill="#63716d">8 wall designs total: 2 materials x 4 surfaces. The complete wall is recolored, preserving its texture.</text>
+
+    <rect x="40" y="522" width="1520" height="352" rx="14" fill="#fff" stroke="#d8d6cc" stroke-width="2"/>
+    <text x="70" y="562" font-size="24" font-weight="bold">2. Separate transparent PNGs — one design per asset</text>
+    <text x="70" y="590" font-size="17" fill="#63716d">Each part keeps its own colors when the wall is recolored. Checkerboard represents transparency.</text>
+    <rect x="90" y="613" width="120" height="116" fill="url(#checker)" stroke="#d5d5d5"/><use href="#window-a" x="127" y="641"/>
+    <rect x="235" y="613" width="120" height="116" fill="url(#checker)" stroke="#d5d5d5"/><use href="#window-b" x="272" y="641"/>
+    <text x="90" y="758" font-size="18" font-weight="bold">Upper windows: 2 designs</text>
+    <text x="90" y="783" font-size="16" fill="#63716d">192 x 256 each</text>
+    <rect x="395" y="613" width="120" height="116" fill="url(#checker)" stroke="#d5d5d5"/><use href="#display" x="423" y="631"/>
+    <text x="395" y="758" font-size="18" font-weight="bold">Display window: 1</text>
+    <text x="395" y="783" font-size="16" fill="#63716d">256 x 320</text>
+    <rect x="650" y="613" width="110" height="116" fill="url(#checker)" stroke="#d5d5d5"/><use href="#door-a" x="689" y="623"/>
+    <rect x="785" y="613" width="110" height="116" fill="url(#checker)" stroke="#d5d5d5"/><use href="#door-b" x="824" y="623"/>
+    <text x="650" y="758" font-size="18" font-weight="bold">Doors: 2 designs</text>
+    <text x="650" y="783" font-size="16" fill="#63716d">128 x 384 each</text>
+    <rect x="960" y="613" width="130" height="116" fill="url(#checker)" stroke="#d5d5d5"/><use href="#sign" x="977" y="659"/>
+    <rect x="1115" y="613" width="130" height="116" fill="url(#checker)" stroke="#d5d5d5"/><use href="#awning" x="1132" y="655"/>
+    <text x="960" y="758" font-size="18" font-weight="bold">Sign: 1</text>
+    <text x="960" y="783" font-size="16" fill="#63716d">384 x 96</text>
+    <text x="1115" y="758" font-size="18" font-weight="bold">Awning: 1</text>
+    <text x="1115" y="783" font-size="16" fill="#63716d">384 x 128</text>
+    <text x="70" y="841" font-size="17" fill="#63716d">The sign and awning are separate flat artwork, not 3D geometry. Balconies are not included initially.</text>
+
+    <rect x="40" y="896" width="1520" height="200" rx="14" fill="#fff" stroke="#d8d6cc" stroke-width="2"/>
+    <text x="70" y="936" font-size="24" font-weight="bold">3. Roofline fronts — separate transparent PNGs</text>
+    <rect x="90" y="963" width="210" height="35" fill="url(#checker)" stroke="#d5d5d5"/><use href="#cap-a" x="90" y="963"/>
+    <rect x="390" y="963" width="210" height="35" fill="url(#checker)" stroke="#d5d5d5"/><use href="#cap-b" x="390" y="963"/>
+    <text x="90" y="1025" font-size="18" font-weight="bold">Cornice</text><text x="390" y="1025" font-size="18" font-weight="bold">Raised decorative front</text>
+    <text x="700" y="984" font-size="18" fill="#63716d">2 designs, 768 x 128 each.</text>
+    <text x="700" y="1011" font-size="18" fill="#63716d">No back or detailed rooftop art required.</text>
+
+    <rect x="40" y="1118" width="1520" height="350" rx="14" fill="#fff" stroke="#d8d6cc" stroke-width="2"/>
+    <text x="70" y="1158" font-size="24" font-weight="bold">4. Example: the app assembles the separate parts</text>
+    <text x="70" y="1186" font-size="17" fill="#63716d">Illustration only; the template defines the positions and the app projects the finished facade.</text>
+    <g transform="translate(95 1215) scale(.8)">
+      <rect x="0" y="35" width="210" height="105" fill="url(#brick)" stroke="#885a4b" stroke-width="3"/>
+      <rect x="0" y="140" width="210" height="140" fill="url(#brick)" stroke="#885a4b" stroke-width="3"/>
+      <use href="#cap-a" x="0" y="0"/>
+      <use href="#window-a" transform="translate(27 55) scale(.8)"/>
+      <use href="#window-a" transform="translate(87 55) scale(.8)"/>
+      <use href="#window-a" transform="translate(147 55) scale(.8)"/>
+      <use href="#display" transform="translate(15 188) scale(.8)"/>
+      <use href="#door-a" transform="translate(90 187) scale(.95)"/>
+      <use href="#display" transform="translate(142 188) scale(.8)"/>
+      <use href="#sign" transform="translate(59 148) scale(.96)"/>
+      <use href="#awning" transform="translate(59 171) scale(.96)"/>
+    </g>
+    <text x="380" y="1245" font-size="20" font-weight="bold">Wall + windows + door + sign + awning + roofline</text>
+    <text x="380" y="1280" font-size="18" fill="#63716d">Choose different compatible assets and layouts to create varied buildings.</text>
+    <text x="380" y="1315" font-size="18" fill="#63716d">Building placement remains adjustable; individual part positions follow templates.</text>
+    <text x="380" y="1360" font-size="18" fill="#63716d">17 designs x 3 aligned frames = 51 PNGs. Repeat a frame for non-boiling parts.</text>
+    <text x="380" y="1395" font-size="18" fill="#63716d">No color masks: tint the wall first, then add all the separate details.</text>
+    <text x="50" y="1520" font-size="16" fill="#78827d">Concept guide, not production art. See the accompanying plan for file layout, animation, cutaway, and collision behavior.</text>
+  </g>
+</svg>

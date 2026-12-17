@@ -28,13 +28,33 @@ render assets unless asked.
     Worker functions/arguments must be picklable and contain no Tk objects.
     Animated preview reuses a worker-local `ShotRenderer`. Project changes
     explicitly clear the worker's render caches before requesting previews.
+    Motion preview reuses the same worker-local actors/simulation but calls
+    `ShotRenderer.motion_frame` instead of artwork composition. Its geometric
+    backdrop has a separate cache; detail/trails toggles do not rebuild actors.
+    Viewer preferences stay outside `Params` and the serialized scene variables.
+    Motion playback uses elapsed time at shot FPS, stops at the final frame,
+    and only skips display frames, never simulation steps. Keep viewer/custom
+    timeline playheads synchronized and preserve revision/cancellation checks.
+    Pet-positioning close-ups, exports, and thumbnails remain full artwork.
   - `main()` starts the GUI. There is no CLI argument parser.
 - `crowd.py`
   - Loads and caches layered walk-cycle assets from `Animations/`.
   - `make_crowd` creates a reproducible crowd from `Params.crowd_seed`;
     `draw_frame` composites sprites in depth order.
   - `_PersonFrames` lazily recolors and caches at most 12 sprites per person.
-    Preserve frame-zero route bounds, RNG consumption, and exact sprite pixels.
+    Preserve exact sprite pixels and bounded replacement/facing caches.
+  - `CrowdTraversal` and `prepare_traversals` extract finite visible journeys
+    from seeded straight/world routes, with conservative hidden boundaries.
+    Canonical shot dimensions determine the routes, not preview resolution.
+    World-route allocation uses visible crossing/sidewalk capacity, rather than
+    a fixed half-and-half split; retain both when visible and the cap permits.
+    `CrowdSimulation` keeps capped reusable slots, steers actual walkers, and
+    hands them off only across fully hidden output frames. Appearance generations,
+    traversal indices, entered state, and local progress must survive checkpoint replay.
+    Never count a hidden relocation as physical travel or retain stale passing
+    state. New arrivals always receive seeded new looks; `loop_pedestrians` is
+    accepted only as a validated retired setting when reading old saves.
+    Reject layouts with no safe hidden traversal rather than using visible pop-ins.
   - `WalkRoute`, `Obstacle`, and `Person` represent routes, avoidance, and
     walker motion.
   - `DogInteraction` resolves the optional custom-pedestrian approach, pet,
@@ -42,7 +62,9 @@ render assets unless asked.
     changes the real stop; all render paths share the same choreography.
     `InteractionObstacles` caches deterministic passing sides from frame zero
     to prevent crowd walkers jumping across moving actors when scrubbing.
-    Ordinary shots retain the original seeded crowd and obstacle path.
+    Shots without sidewalks or visible buildings use seeded straight crossing
+    routes with circular dog avoidance; zero clearance does not displace walkers.
+    Only sidewalk/building shots use `_prepare_world_routes`.
   - Built-in `petting` layers have a male-hair-only fallback and use standing
     body scale, not a crop enlarged to standing height. Generic imported clips
     still require both hair variants.
@@ -65,6 +87,9 @@ render assets unless asked.
   animation directories.
 - Crowd appearance and placement are seeded. Preserve seed-based
   reproducibility when changing randomization.
+- Maximum people caps reusable automatic slots. Replenishment skips long hidden
+  route excursions; validate sustained density over shot windows, not just the cap
+  or frame-zero population. Custom/imported walkers remain outside that cap.
 - Walkers use camera-relative forward/backward animation, enter and exit
   outside the image, and are composited far-to-near. The dog can affect walker
   routes even when rendering animation frames.
@@ -114,7 +139,7 @@ Python installation. No requirements file or project build configuration is
 present. Run the focused tests with:
 
 ```powershell
-python -m unittest test_backgrounds test_sequences
+python -m unittest test_crowd_simulation test_backgrounds test_sequences
 ```
 
 Tests use temporary asset/output files and withdrawn Tk roots. For source-only
