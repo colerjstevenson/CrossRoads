@@ -528,6 +528,7 @@ class CrowdSimulation:
         next_guides = self._guides(frame)[0]
         next_positions = next_guides.copy()
         next_offsets = self.offsets + corrections * dt
+        motion_blend = 1 - math.exp(-dt / (self.params.anim_fps * .15))
         for i, agent in enumerate(self.agents):
             blocked = False
             if not movable[i]:
@@ -541,6 +542,11 @@ class CrowdSimulation:
                 next_offsets[i] *= taper
             candidate = next_guides[i] + next_offsets[i]
             if movable[i] and strength > 0:
+                if i < self.automatic:
+                    velocity = (candidate - self.positions[i]) / dt
+                    if np.linalg.norm(velocity - self.motion[i]) > 1e-9:
+                        velocity = self.motion[i] + (velocity - self.motion[i]) * motion_blend
+                        candidate = self.positions[i] + velocity * dt
                 candidate = self._clear_obstacles(i, candidate, frame)
                 next_offsets[i] = candidate - next_guides[i]
             active_obstacles = obstacles if movable[i] and strength > 0 else ()
@@ -584,14 +590,19 @@ class CrowdSimulation:
                         f"An automatic pedestrian could not follow its route for at least "
                         f"one second by frame {math.ceil(frame) + 1}; adjust the scene.")
             next_positions[i] = candidate
+            corrections[i] = (candidate - next_guides[i] - self.offsets[i]) / dt
             if i < self.automatic and speeds[i] > 1e-9:
                 shift = float((candidate - next_guides[i]) @ units[i]) / speeds[i]
                 shifted_guide = self._guide_pose(i, self.clock[i] + shift)
-                if self._allowed(i, candidate, candidate, shifted_guide, active_obstacles):
+                rebase = np.asarray(shifted_guide) - next_guides[i]
+                same_segment = np.linalg.norm(rebase - units[i] * shift * speeds[i]) < 1e-8
+                if same_segment and self._allowed(
+                        i, candidate, candidate, shifted_guide, active_obstacles):
+                    # Rebasing route progress is not a steering impulse.
+                    corrections[i] -= units[i] * float(corrections[i] @ units[i])
                     self.clock[i] += shift
                     next_guides[i] = shifted_guide
             next_offsets[i] = candidate - next_guides[i]
-            corrections[i] = (next_offsets[i] - self.offsets[i]) / dt
         movement = np.linalg.norm(next_positions - self.positions, axis=1)
         # A hidden loop wrap must not advance the gait by the teleport distance.
         movement = np.minimum(movement, speeds * dt * 2)

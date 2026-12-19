@@ -48,8 +48,9 @@ an error; adjust the camera, sidewalks, buildings, or dog clearance rather than
 allowing visible pop-ins.
 **Personal space** sets how close walkers prefer to pass one another, and
 **Steering strength** controls how strongly they avoid other walkers and
-obstacles. Their displayed facing changes smoothly instead of flipping on small
-steering adjustments; their paths and obstacle clearance remain unchanged.
+obstacles. Automatic walkers ease changes in movement as they steer and turn
+corners, while still respecting walkable boundaries and obstacle clearance.
+Their displayed facing also stays stable through small steering adjustments.
 On single-road crossings with sidewalks, automatic walkers use the crossing
 width and bend locally around the dog's keep-away zone when space permits.
 In the Dog tab, **Dog blinks occasionally** is on by default and adds brief,

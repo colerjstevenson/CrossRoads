@@ -40,6 +40,29 @@ class CrowdSimulationTests(unittest.TestCase):
         self.assertLess(max(math.dist(poses[t][0], poses[t - 1][0])
                             for t in range(1, 41)), .25)
 
+    def test_avoidance_at_a_corner_does_not_cause_backtracking_or_jumps(self):
+        for side in (-1, 1):
+            with self.subTest(side=side):
+                walker = self.person(offset=0)
+                walker.set_detour(((-3, 0), (0, 0), (0, side * 3)))
+                fixed = crowd.CustomWalker(
+                    crowd.CustomPedestrian("fixed", ((-.5, 0),)), 1.75, 12)
+                simulation = crowd_simulation.CrowdSimulation(
+                    self.params, [walker], [fixed])
+                positions = np.array([walker.ground_pose(frame) for frame in range(46)])
+                movement = np.diff(positions, axis=0)
+                step = walker.rate / crowd.FRAME_COUNT * crowd.STRIDE_FACTOR * walker.height
+                self.assertGreaterEqual(
+                    np.min(np.sum(movement[:-1] * movement[1:], axis=1)), -1e-8)
+                self.assertLess(np.max(np.linalg.norm(movement, axis=1)), step * 1.5)
+                self.assertLess(
+                    np.max(np.linalg.norm(np.diff(movement, axis=0), axis=1)), step * .6)
+                self.assertGreater(positions[-1, 1] * side, 1)
+                simulation.advance(320)
+                np.testing.assert_array_equal(
+                    [walker.ground_pose(frame) for frame in (20, 30, 40)],
+                    positions[[20, 30, 40]])
+
     def test_crowd_facing_does_not_flicker_during_steering(self):
         renderer = app.ShotRenderer(replace(
             self.params, width=320, height=427, depth=app.Params().depth,
